@@ -314,6 +314,78 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not allowed", result["Message"])
         self.assertIn(":Invalid:", result["Message"])
 
+    def _flair_user(self, name="TestUser"):
+        user = MagicMock()
+        user.name = name
+        self.mock_data_instance.read_triflairs.return_value = [(":NRG:",)]
+        return user
+
+    async def test_handle_flair_request_permanent_error_is_not_retried(self):
+        """An error retrying can't fix (e.g. deleted account) fails right away."""
+        user = self._flair_user()
+        self.bridge.subreddit.flair.set.side_effect = RuntimeError("USER_DOESNT_EXIST")
+        crashes_before = global_settings.thread_crashes["asyncio"]
+
+        result = await self.bridge.handle_flair_request(user, ":NRG:")
+
+        self.assertFalse(result["Succeeded"])
+        self.assertNotEqual(result["Message"], "Reddit Error")
+        self.assertIn("couldn't set your flair", result["Message"])
+        self.assertEqual(global_settings.thread_crashes["asyncio"], crashes_before)
+        self.mock_error.assert_called()
+
+    @patch("reddit_bridge.asyncio.sleep", new_callable=AsyncMock)
+    async def test_handle_flair_request_gives_up_after_max_attempts(self, _sleep):
+        """Temporary errors are retried, but only a few times."""
+        import reddit_bridge
+        from asyncprawcore.exceptions import RequestException
+
+        user = self._flair_user()
+        self.bridge.subreddit.flair.set.side_effect = RequestException(
+            Exception("timeout"), (), {}
+        )
+
+        messages = [
+            (await self.bridge.handle_flair_request(user, ":NRG:"))["Message"]
+            for _ in range(reddit_bridge.FLAIR_MAX_ATTEMPTS)
+        ]
+
+        self.assertEqual(
+            messages[:-1], ["Reddit Error"] * (reddit_bridge.FLAIR_MAX_ATTEMPTS - 1)
+        )
+        self.assertIn("couldn't set your flair", messages[-1])
+        self.assertEqual(self.bridge.flair_attempts, {})
+
+    @patch("reddit_bridge.asyncio.sleep", new_callable=AsyncMock)
+    async def test_handle_flair_request_success_resets_attempts(self, _sleep):
+        from asyncprawcore.exceptions import RequestException
+
+        user = self._flair_user()
+        self.bridge.subreddit.flair.set.side_effect = [
+            RequestException(Exception("timeout"), (), {}),
+            None,
+        ]
+
+        first = await self.bridge.handle_flair_request(user, ":NRG:")
+        second = await self.bridge.handle_flair_request(user, ":NRG:")
+
+        self.assertEqual(first["Message"], "Reddit Error")
+        self.assertTrue(second["Succeeded"])
+        self.assertEqual(self.bridge.flair_attempts, {})
+
+    async def test_handle_flair_request_mod_error_does_not_raise(self):
+        """A mod's free-text flair that Reddit rejects fails cleanly."""
+        user = self._flair_user("a_mod")
+        mod = MagicMock()
+        mod.name = "a_mod"
+        self.bridge.moderators = [mod]
+        self.bridge.subreddit.flair.set.side_effect = RuntimeError("flair too long")
+
+        result = await self.bridge.handle_flair_request(user, "x" * 100)
+
+        self.assertFalse(result["Succeeded"])
+        self.assertIn("couldn't set your flair", result["Message"])
+
     async def test_stream_modlog_appends_log(self):
         """Test that a valid mod log is appended."""
         global_settings.filtered_mod_log = ["some_bot"]

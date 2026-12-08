@@ -12,6 +12,14 @@ from global_settings import rleb_log_info
 from asyncpraw.models import ModmailConversation
 from pprint import pprint
 
+# How many times to try setting a flair when Reddit has temporary errors.
+FLAIR_MAX_ATTEMPTS = 3
+
+FLAIR_FAILED_MESSAGE = (
+    "Sorry, I couldn't set your flair because Reddit returned an error. "
+    "The moderators have been notified."
+)
+
 # keys that trigger multiflair request, from modmail or u/RLMatchThreads's inbox. The keys should be lowercase and stripped of whitespace.
 multiflair_request_keys = [
     "flair",
@@ -42,6 +50,9 @@ class RedditBridge:
         subreddit_name: str,
     ):
         rleb_log_info("[REDDIT]: RedditBridge initialized.")
+        # Temporary-error counts per (username, flair text), so a flair request
+        # isn't retried forever.
+        self.flair_attempts: dict[tuple[str, str], int] = {}
         # Create new async Praw instance
         self.reddit = asyncpraw.Reddit(
             client_id=client_id,
@@ -728,7 +739,11 @@ class RedditBridge:
         # mods can set it to anything so they can add text such as "moderator" to flair
 
         if user.name in list(map(lambda x: x.name, self.moderators)):
-            await self.subreddit.flair.set(user, text=body, css_class="")
+            status = await self.set_user_flair(user, body)
+            if status == "retry":
+                return {"Succeeded": False, "Message": "Reddit Error"}
+            if status == "failed":
+                return {"Succeeded": False, "Message": FLAIR_FAILED_MESSAGE}
             rleb_log_info(
                 "REDDIT: Set mod flair for {0} to {1}".format(user.name, body)
             )
@@ -781,39 +796,13 @@ class RedditBridge:
                 rleb_log_info(
                     f"REDDIT: Setting flair for {user.name} to {' '.join(request_allowed)}"
                 )
-                try:
-                    await self.subreddit.flair.set(
-                        redditor=user, text=" ".join(request_allowed), css_class=""
-                    )
-                except prawcore.exceptions.TooManyRequests as e:
-                    global_settings.rleb_log_error(
-                        f"[REDDIT]: get_from_modlog() -> {str(e)}"
-                    )
-                    await asyncio.sleep(60 * 11)
+                status = await self.set_user_flair(user, " ".join(request_allowed))
+                if status == "retry":
                     result["Succeeded"] = False
                     result["Message"] = "Reddit Error"
-                except prawcore.exceptions.ServerError:
-                    await asyncio.sleep(10)
+                elif status == "failed":
                     result["Succeeded"] = False
-                    result["Message"] = "Reddit Error"
-                except prawcore.exceptions.RequestException as e:
-                    global_settings.rleb_log_error(
-                        f"[REDDIT]: get_from_modlog()) -> {str(e)}"
-                    )
-                    await asyncio.sleep(
-                        60
-                    )  # timeout error, just wait awhile and try again
-                    result["Succeeded"] = False
-                    result["Message"] = "Reddit Error"
-                except Exception as e:
-                    global_settings.rleb_log_error(
-                        f"[REDDIT]: epdate_submission - {str(e)}"
-                    )
-                    global_settings.rleb_log_error(traceback.format_exc())
-                    global_settings.thread_crashes["asyncio"] += 1
-                    global_settings.last_datetime_crashed["asyncio"] = datetime.now()
-                    result["Succeeded"] = False
-                    result["Message"] = "Reddit Error"
+                    result["Message"] = FLAIR_FAILED_MESSAGE
                 else:
                     result["Message"] = (
                         f"I have successfully set your flairs to {','.join(request_allowed)}"
@@ -825,6 +814,55 @@ class RedditBridge:
                 )
 
             return result
+
+    async def set_user_flair(
+        self, user: asyncpraw.reddit.models.Redditor, text: str
+    ) -> str:
+        """Set a user's flair, giving up after repeated or permanent errors.
+
+        Returns:
+            "ok": the flair was set.
+            "retry": Reddit had a temporary problem; try the request again later.
+            "failed": giving up. Either Reddit rejected the change (e.g. deleted
+                account, flair text too long) or it kept failing; mods are told
+                in the error log.
+        """
+        key = (user.name, text)
+        try:
+            await self.subreddit.flair.set(redditor=user, text=text, css_class="")
+        except (
+            prawcore.exceptions.TooManyRequests,
+            prawcore.exceptions.ServerError,
+            prawcore.exceptions.RequestException,
+        ) as e:
+            attempts = self.flair_attempts.get(key, 0) + 1
+            if attempts >= FLAIR_MAX_ATTEMPTS:
+                self.flair_attempts.pop(key, None)
+                global_settings.rleb_log_error(
+                    f"[REDDIT]: Gave up setting flair for u/{user.name} to '{text}' "
+                    f"after {attempts} tries - {type(e).__name__}: {e}"
+                )
+                return "failed"
+            self.flair_attempts[key] = attempts
+            if isinstance(e, prawcore.exceptions.TooManyRequests):
+                global_settings.rleb_log_error(f"[REDDIT]: set_user_flair() -> {e}")
+                await asyncio.sleep(60 * 11)
+            elif isinstance(e, prawcore.exceptions.ServerError):
+                await asyncio.sleep(10)  # Reddit server borked, try again
+            else:
+                global_settings.rleb_log_error(f"[REDDIT]: set_user_flair() -> {e}")
+                await asyncio.sleep(60)  # timeout error, wait awhile and try again
+            return "retry"
+        except Exception as e:
+            # Not a temporary problem, so retrying won't help.
+            self.flair_attempts.pop(key, None)
+            global_settings.rleb_log_error(
+                f"[REDDIT]: Couldn't set flair for u/{user.name} to '{text}' - "
+                f"{type(e).__name__}: {e}"
+            )
+            return "failed"
+        self.flair_attempts.pop(key, None)
+        return "ok"
 
     async def get_from_modlog(self, action: str, limit: int):
         try:
