@@ -388,6 +388,6 @@ PASTEEE_APP_KEY = (
     os.environ.get("PASTEEE_APP_KEY") or config["Pastebin"]["PASTEEE_APP_KEY"]
 )
 
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY") or config.get(
-    "LLM", "ANTHROPIC_API_KEY", fallback="None"
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY") or config.get(
+    "LLM", "OPENROUTER_API_KEY", fallback="None"
 )
