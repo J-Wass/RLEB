@@ -255,6 +255,40 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
         message.reply.assert_not_awaited()
         self.bridge.reddit.inbox.mark_read.assert_awaited_once()
 
+    async def test_process_inbox_failed_reply_is_not_a_crash(self):
+        """If the user can't be messaged back, the message is still marked read."""
+        mock_message = MagicMock()
+        mock_message.subject = "flair"
+        mock_message.body = ":NRG:"
+        mock_message.author = "fan_boy"
+        mock_message.reply = AsyncMock(side_effect=RuntimeError("NOT_WHITELISTED_BY_USER"))
+        self.bridge.reddit.inbox.mark_read = AsyncMock()
+
+        async def mock_stream_gen():
+            yield mock_message
+            yield None
+
+        stream = mock_stream_gen()
+        self.bridge.inbox_stream = stream
+        self.bridge.handle_flair_request = AsyncMock(
+            return_value={"Succeeded": True, "Message": "Done"}
+        )
+        crashes_before = global_settings.thread_crashes["asyncio"]
+
+        task = asyncio.create_task(self.bridge.process_inbox())
+        await asyncio.sleep(0.1)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+        self.bridge.reddit.inbox.mark_read.assert_awaited_once_with([mock_message])
+        self.assertEqual(global_settings.thread_crashes["asyncio"], crashes_before)
+        self.mock_error.assert_not_called()
+        # The stream wasn't rebuilt by the loop's crash handler.
+        self.assertIs(self.bridge.inbox_stream, stream)
+
     async def test_process_inbox_non_flair_dm_is_ignored(self):
         message, handler = await self._run_inbox_with(
             "hello", ":NRG:", {"Succeeded": True, "Message": "Done"}

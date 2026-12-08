@@ -358,7 +358,15 @@ class RedditBridge:
                                 "Reddit had a problem setting your flair. "
                                 "Please try again in a few minutes."
                             )
-                        await unread_message.reply(reply)
+                        try:
+                            await unread_message.reply(reply)
+                        except Exception as e:
+                            # e.g. the user blocked the bot or deleted their account.
+                            # The flair request is already done, so this isn't a crash.
+                            rleb_log_info(
+                                f"[REDDIT]: Couldn't reply to flair DM from u/{user} - "
+                                f"{type(e).__name__}: {e}"
+                            )
 
                     # Mark message as read now that we have processed it.
                     await self.reddit.inbox.mark_read([unread_message])
