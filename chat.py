@@ -2,32 +2,33 @@ import global_settings
 import aiohttp
 import asyncio
 
-# Use Claude Sonnet 4
-MODEL_ID = "claude-sonnet-4-20250514"
+# Best free model on OpenRouter, with fallbacks in case it is rate-limited or retired.
+# `openrouter/free` routes to any currently available free model as a last resort.
+MODEL_ID = "nvidia/nemotron-3-ultra-550b-a55b:free"
+FALLBACK_MODEL_IDS = ["google/gemma-4-31b-it:free", "openrouter/free"]
 
 
 async def ask_claude(message: str) -> str:
     """
-    Send a message to Claude Sonnet 4 API and return the response text.
+    Send a message to a free OpenRouter model and return the response text.
     Args:
         message (str): The user's question or prompt.
     Returns:
-        str: The response from Claude.
+        str: The model's response.
     """
-    api_key = getattr(global_settings, "ANTHROPIC_API_KEY", None)
-    if not api_key:
+    api_key = getattr(global_settings, "OPENROUTER_API_KEY", None)
+    if not api_key or api_key == "None":
         raise RuntimeError(
-            "Anthropic API key not found in global_settings.ANTHROPIC_API_KEY"
+            "OpenRouter API key not found in global_settings.OPENROUTER_API_KEY"
         )
 
-    url = "https://api.anthropic.com/v1/messages"
+    url = "https://openrouter.ai/api/v1/chat/completions"
     headers = {
-        "x-api-key": api_key,
-        "anthropic-version": "2023-06-01",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
     payload = {
-        "model": MODEL_ID,
+        "models": [MODEL_ID, *FALLBACK_MODEL_IDS],
         "max_tokens": 1024,
         "messages": [{"role": "user", "content": message}],
     }
@@ -36,6 +37,9 @@ async def ask_claude(message: str) -> str:
         async with session.post(url, headers=headers, json=payload) as resp:
             if resp.status != 200:
                 text = await resp.text()
-                raise RuntimeError(f"Claude API error: {resp.status} {text}")
+                raise RuntimeError(f"OpenRouter API error: {resp.status} {text}")
             data = await resp.json()
-            return data["content"][0]["text"].strip()
+            if "error" in data:
+                raise RuntimeError(f"OpenRouter API error: {data['error']}")
+            content = data["choices"][0]["message"].get("content") or ""
+            return content.strip()

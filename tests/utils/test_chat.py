@@ -23,12 +23,12 @@ class TestChat(unittest.IsolatedAsyncioTestCase):
 
     def test_ask_claude_missing_api_key(self):
         """Test error when API key is missing"""
-        with patch("global_settings.ANTHROPIC_API_KEY", None):
+        with patch("global_settings.OPENROUTER_API_KEY", None):
             with self.assertRaises(RuntimeError) as context:
                 # We need to run this in an event loop since it's async
                 asyncio.run(self.chat_module.ask_claude("test message"))
 
-            self.assertIn("Anthropic API key not found", str(context.exception))
+            self.assertIn("OpenRouter API key not found", str(context.exception))
 
     def test_ask_claude_function_exists(self):
         """Test that the ask_claude function exists and is callable"""
@@ -37,13 +37,15 @@ class TestChat(unittest.IsolatedAsyncioTestCase):
 
     def test_model_id_constant(self):
         """Test that the MODEL_ID constant is set correctly"""
-        self.assertEqual(self.chat_module.MODEL_ID, "claude-sonnet-4-20250514")
+        self.assertEqual(
+            self.chat_module.MODEL_ID, "nvidia/nemotron-3-ultra-550b-a55b:free"
+        )
 
     @patch("chat.aiohttp.ClientSession")
     async def test_ask_claude_basic_structure(self, mock_session_class):
         """Test basic structure without complex HTTP mocking"""
         # Mock the API key
-        with patch("global_settings.ANTHROPIC_API_KEY", "test_api_key"):
+        with patch("global_settings.OPENROUTER_API_KEY", "test_api_key"):
             # This will fail due to mocking issues, but we can test the structure
             try:
                 await self.chat_module.ask_claude("test message")
