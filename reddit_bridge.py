@@ -339,8 +339,26 @@ class RedditBridge:
 
                     # if message is a flair request
                     subject = unread_message.subject.lower().replace(" ", "")
-                    if subject in multiflair_request_keys:
-                        await self.handle_flair_request(user, body)
+                    # Replies in a flair DM thread come in as "re: flair".
+                    is_reply = subject.startswith("re:")
+                    while subject.startswith("re:"):
+                        subject = subject[len("re:") :]
+                    # A reply only counts if it has flairs in it, so a "thanks"
+                    # doesn't get an error back.
+                    if subject in multiflair_request_keys and (
+                        not is_reply
+                        or re.findall(global_settings.flair_pattern, body)
+                    ):
+                        result = await self.handle_flair_request(user, body)
+                        reply = result["Message"]
+                        if reply == "Reddit Error":
+                            # The inbox stream won't give us this message again, so
+                            # ask the user to retry instead of dropping it.
+                            reply = (
+                                "Reddit had a problem setting your flair. "
+                                "Please try again in a few minutes."
+                            )
+                        await unread_message.reply(reply)
 
                     # Mark message as read now that we have processed it.
                     await self.reddit.inbox.mark_read([unread_message])

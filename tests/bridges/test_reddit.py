@@ -165,13 +165,16 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
         )
         mock_message.body = ":NRG: :G2:"
         mock_message.author = "fan_boy"
+        mock_message.reply = AsyncMock()
 
         async def mock_stream_gen():
             yield mock_message
             yield None
 
         self.bridge.inbox_stream = mock_stream_gen()
-        self.bridge.handle_flair_request = AsyncMock()
+        self.bridge.handle_flair_request = AsyncMock(
+            return_value={"Succeeded": True, "Message": "Done"}
+        )
 
         task = asyncio.create_task(self.bridge.process_inbox())
 
@@ -182,6 +185,9 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
             mock_message.author, mock_message.body
         )
 
+        # The result is sent back to the user
+        mock_message.reply.assert_awaited_once_with("Done")
+
         # Verify message marked as read
         self.bridge.reddit.inbox.mark_read.assert_called_once()  # type: ignore
 
@@ -191,6 +197,70 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
             await task
         except asyncio.CancelledError:
             pass  # Expected
+
+    async def _run_inbox_with(self, subject, body, handler_result):
+        """Run process_inbox over one DM and return (message, handler mock)."""
+        mock_message = MagicMock()
+        mock_message.subject = subject
+        mock_message.body = body
+        mock_message.author = "fan_boy"
+        mock_message.reply = AsyncMock()
+        self.bridge.reddit.inbox.mark_read = AsyncMock()
+
+        async def mock_stream_gen():
+            yield mock_message
+            yield None
+
+        self.bridge.inbox_stream = mock_stream_gen()
+        self.bridge.handle_flair_request = AsyncMock(return_value=handler_result)
+
+        task = asyncio.create_task(self.bridge.process_inbox())
+        await asyncio.sleep(0.1)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return mock_message, self.bridge.handle_flair_request
+
+    async def test_process_inbox_sends_error_back(self):
+        """A rejected DM request tells the user why."""
+        message, handler = await self._run_inbox_with(
+            "flair", ":Typo:", {"Succeeded": False, "Message": "not allowed"}
+        )
+        handler.assert_awaited_once()
+        message.reply.assert_awaited_once_with("not allowed")
+
+    async def test_process_inbox_reddit_error_asks_user_to_retry(self):
+        message, _ = await self._run_inbox_with(
+            "flair", ":NRG:", {"Succeeded": False, "Message": "Reddit Error"}
+        )
+        (reply,), _ = message.reply.await_args
+        self.assertNotEqual(reply, "Reddit Error")
+        self.assertIn("try again", reply)
+
+    async def test_process_inbox_reply_with_flairs_is_processed(self):
+        """A corrected request sent as a reply in the DM thread is handled."""
+        message, handler = await self._run_inbox_with(
+            "re: Flair", ":NRG:", {"Succeeded": True, "Message": "Done"}
+        )
+        handler.assert_awaited_once_with("fan_boy", ":NRG:")
+        message.reply.assert_awaited_once_with("Done")
+
+    async def test_process_inbox_reply_without_flairs_is_ignored(self):
+        message, handler = await self._run_inbox_with(
+            "re: flair", "thanks!", {"Succeeded": True, "Message": "Done"}
+        )
+        handler.assert_not_awaited()
+        message.reply.assert_not_awaited()
+        self.bridge.reddit.inbox.mark_read.assert_awaited_once()
+
+    async def test_process_inbox_non_flair_dm_is_ignored(self):
+        message, handler = await self._run_inbox_with(
+            "hello", ":NRG:", {"Succeeded": True, "Message": "Done"}
+        )
+        handler.assert_not_awaited()
+        message.reply.assert_not_awaited()
 
     async def test_stream_modmail_flair_request(self):
         """Test modmail stream handling a flair request."""
