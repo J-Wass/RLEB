@@ -17,7 +17,7 @@ FLAIR_MAX_ATTEMPTS = 3
 
 FLAIR_FAILED_MESSAGE = (
     "Sorry, I couldn't set your flair because Reddit returned an error. "
-    "The moderators have been notified."
+    "Please try again in 30 minutes."
 )
 
 # keys that trigger multiflair request, from modmail or u/RLMatchThreads's inbox. The keys should be lowercase and stripped of whitespace.
