@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import MagicMock, patch, AsyncMock
 import sys
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import asyncio
 
 # Add parent directory to path so we can import modules
@@ -10,6 +10,11 @@ sys.path.append(os.path.dirname(os.path.realpath(__file__)) + "/../..")
 
 from reddit_bridge import RedditBridge, multiflair_request_keys
 import global_settings
+
+
+def _ago(minutes: float) -> str:
+    """A modmail-style ISO timestamp from `minutes` ago."""
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
 
 
 class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
@@ -270,7 +275,7 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
 
         status = await self.bridge.process_flair_conversation(convo)
 
-        self.assertEqual(status, "not_flair")
+        self.assertEqual(status, "for_mods")
         self.bridge.handle_flair_request.assert_not_awaited()
         convo.reply.assert_not_awaited()
         convo.archive.assert_not_awaited()
@@ -291,17 +296,53 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
 
         status = await self.bridge.process_flair_conversation(convo)
 
-        self.assertEqual(status, "handled")
+        self.assertEqual(status, "for_mods")
         self.bridge.handle_flair_request.assert_not_awaited()
         convo.reply.assert_not_awaited()
         convo.archive.assert_not_awaited()
+
+    async def test_flair_conversation_handled_by_human_mod_is_left_alone(self):
+        """The bot never replied, a mod answered by hand, and the user replied."""
+        convo = self._flair_convo(
+            [
+                ("user", "can I have custom text?"),
+                ("some_mod", "no custom text allowed"),
+                ("user", "ok"),
+            ]
+        )
+        self.bridge.handle_flair_request = AsyncMock()
+
+        status = await self.bridge.process_flair_conversation(convo)
+
+        self.assertEqual(status, "for_mods")
+        self.bridge.handle_flair_request.assert_not_awaited()
+        convo.reply.assert_not_awaited()
+        convo.archive.assert_not_awaited()
+
+    async def test_flair_conversation_mod_joined_after_bot_is_left_alone(self):
+        """Once a mod steps in, even a valid request is left to them."""
+        convo = self._flair_convo(
+            [
+                ("user", ":typo:"),
+                ("RLMatchThreads", "not allowed"),
+                ("some_mod", "copy it from the wiki"),
+                ("user", ":NRG:"),
+            ]
+        )
+        self.bridge.handle_flair_request = AsyncMock()
+
+        status = await self.bridge.process_flair_conversation(convo)
+
+        self.assertEqual(status, "for_mods")
+        self.bridge.handle_flair_request.assert_not_awaited()
+        convo.reply.assert_not_awaited()
 
     async def test_stream_modmail_non_flair_follow_up_goes_to_queue(self):
         """A non-flair follow-up that lands in New is queued for the mods."""
         convo = self._flair_convo(
             [("user", ":NRG:"), ("RLMatchThreads", "Done"), ("user", "thanks!")]
         )
-        convo.last_unread = "2026-12-08T10:00:00+00:00"
+        convo.last_unread = _ago(minutes=1)
 
         async def mock_stream_gen(*args, **kwargs):
             if kwargs.get("state") == "new":
@@ -325,14 +366,14 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
         """User replies in archived flair threads are processed once."""
         replied = self._flair_convo(
             [("user", ":typo:"), ("RLMatchThreads", "not allowed"), ("user", ":NRG:")],
-            ("2026-12-08T10:05:00.000000+00:00", "2026-12-08T10:01:00.000000+00:00"),
+            (_ago(minutes=5), _ago(minutes=9)),
         )
         stale = self._flair_convo(
             [("user", ":NRG:"), ("RLMatchThreads", "Done")],
-            ("2026-12-08T10:00:00.000000+00:00", "2026-12-08T10:01:00.000000+00:00"),
+            (_ago(minutes=10), _ago(minutes=9)),
         )
 
-        def conversations(state):
+        def conversations(state, **kwargs):
             async def gen():
                 if state == "archived":
                     yield stale
@@ -355,10 +396,10 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
     async def test_check_flair_follow_ups_unarchives_non_flair_reply(self):
         convo = self._flair_convo(
             [("user", ":NRG:"), ("RLMatchThreads", "Done"), ("user", "a question")],
-            ("2026-12-08T10:05:00+00:00", "2026-12-08T10:01:00+00:00"),
+            (_ago(minutes=5), _ago(minutes=9)),
         )
 
-        def conversations(state):
+        def conversations(state, **kwargs):
             async def gen():
                 if state == "archived":
                     yield convo
@@ -371,6 +412,63 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
 
         convo.unarchive.assert_awaited_once()
         convo.reply.assert_not_awaited()
+
+    async def test_check_flair_follow_ups_ignores_old_replies(self):
+        """Replies older than FLAIR_FOLLOW_UP_MAX_AGE aren't looked at."""
+        import reddit_bridge
+
+        max_age_minutes = reddit_bridge.FLAIR_FOLLOW_UP_MAX_AGE.total_seconds() / 60
+        old = self._flair_convo(
+            [("user", ":typo:"), ("RLMatchThreads", "not allowed"), ("user", ":NRG:")],
+            (_ago(minutes=max_age_minutes + 5), _ago(minutes=max_age_minutes + 9)),
+        )
+        limits = []
+
+        def conversations(state, **kwargs):
+            limits.append(kwargs.get("limit"))
+
+            async def gen():
+                if state == "archived":
+                    yield old
+
+            return gen()
+
+        self.bridge.subreddit.modmail.conversations = conversations
+        self.bridge.handle_flair_request = AsyncMock()
+
+        await self.bridge.check_flair_follow_ups()
+
+        old.load.assert_not_awaited()
+        self.bridge.handle_flair_request.assert_not_awaited()
+        self.assertEqual(limits, [reddit_bridge.FLAIR_FOLLOW_UP_SCAN_LIMIT] * 2)
+
+    async def test_check_flair_follow_ups_unarchives_mod_handled_thread(self):
+        """The reviewer's case, in Archived: left for the mods and unarchived."""
+        convo = self._flair_convo(
+            [
+                ("user", "can I have custom text?"),
+                ("some_mod", "no custom text allowed"),
+                ("user", "ok"),
+            ],
+            (_ago(minutes=5), _ago(minutes=9)),
+        )
+
+        def conversations(state, **kwargs):
+            async def gen():
+                if state == "archived":
+                    yield convo
+
+            return gen()
+
+        self.bridge.subreddit.modmail.conversations = conversations
+        self.bridge.handle_flair_request = AsyncMock()
+
+        await self.bridge.check_flair_follow_ups()
+
+        self.bridge.handle_flair_request.assert_not_awaited()
+        convo.reply.assert_not_awaited()
+        convo.archive.assert_not_awaited()
+        convo.unarchive.assert_awaited_once()
 
     async def test_stream_modmail_removal_reason(self):
         """Test modmail stream filtering removal reasons."""

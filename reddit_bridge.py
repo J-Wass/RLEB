@@ -34,10 +34,29 @@ FLAIR_BOT_NAME = "RLMatchThreads"
 # How often to look for user replies in flair threads outside the New folder.
 FLAIR_FOLLOW_UP_INTERVAL_SECONDS = 60
 
+# How many of the most recent In Progress / Archived threads to look at (one API call).
+FLAIR_FOLLOW_UP_SCAN_LIMIT = 100
+
+# User replies older than this are ignored by the follow-up check.
+FLAIR_FOLLOW_UP_MAX_AGE = timedelta(days=1)
+
 
 def is_flair_request_subject(subject: str) -> bool:
     """Whether a modmail/inbox subject marks a flair request."""
     return subject.lower().replace(" ", "") in multiflair_request_keys
+
+
+def parse_reddit_time(value: object) -> datetime | None:
+    """Parse a modmail ISO timestamp, or None if it's missing or malformed."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def user_replied_last(conversation: ModmailConversation) -> bool:
@@ -45,18 +64,13 @@ def user_replied_last(conversation: ModmailConversation) -> bool:
 
     Uses the listing's timestamps, so no extra API call is needed.
     """
-    user_update = getattr(conversation, "last_user_update", None)
-    mod_update = getattr(conversation, "last_mod_update", None)
-    if not isinstance(user_update, str):
+    user_update = parse_reddit_time(getattr(conversation, "last_user_update", None))
+    if user_update is None:
         return False
-    if not isinstance(mod_update, str):
+    mod_update = parse_reddit_time(getattr(conversation, "last_mod_update", None))
+    if mod_update is None:
         return True
-    try:
-        return datetime.fromisoformat(user_update) > datetime.fromisoformat(
-            mod_update
-        )
-    except ValueError:
-        return False
+    return user_update > mod_update
 
 
 class RedditBridge:
@@ -499,8 +513,8 @@ class RedditBridge:
                     subject = conversation.subject
                     if is_flair_request_subject(subject):
                         status = await self.process_flair_conversation(conversation)
-                        # A follow-up without any flairs is a normal message for the mods.
-                        if status != "not_flair":
+                        # Anything that isn't the bot's to answer is normal modmail.
+                        if status != "for_mods":
                             continue
 
                     # Filter modmail from removal reasons.
@@ -745,7 +759,8 @@ class RedditBridge:
         Returns:
             "handled": answered, or nothing for the bot to do.
             "retry": Reddit error; leave it to be tried again later.
-            "not_flair": a follow-up with no flairs in it, so it's for the mods.
+            "for_mods": not the bot's to answer, because a human mod has taken part
+                in the thread, or it's a follow-up with no flairs in it.
         """
         await conversation.load()
         messages = conversation.messages
@@ -763,15 +778,17 @@ class RedditBridge:
             )
             return "handled"
 
-        if last_message.author != requester:
-            # A human mod spoke last; leave the thread to them.
-            return "handled"
+        if any(
+            m.author != requester and m.author != FLAIR_BOT_NAME for m in messages
+        ):
+            # A human mod has taken part in this thread; leave it to them.
+            return "for_mods"
 
         is_follow_up = any(m.author == FLAIR_BOT_NAME for m in messages)
         if is_follow_up and not re.findall(
             global_settings.flair_pattern, last_message.body_markdown
         ):
-            return "not_flair"
+            return "for_mods"
 
         result = await self.handle_flair_request(
             requester, last_message.body_markdown
@@ -784,16 +801,24 @@ class RedditBridge:
         return "handled"
 
     async def check_flair_follow_ups(self) -> None:
-        """Process user replies in flair threads that are In Progress or Archived."""
+        """Process user replies in flair threads that are In Progress or Archived.
+
+        Only the most recent FLAIR_FOLLOW_UP_SCAN_LIMIT threads in each folder are
+        looked at, and only user replies from the last FLAIR_FOLLOW_UP_MAX_AGE.
+        """
+        cutoff = datetime.now(timezone.utc) - FLAIR_FOLLOW_UP_MAX_AGE
         for state in ("inprogress", "archived"):
             async for conversation in self.subreddit.modmail.conversations(
-                state=state
+                state=state, limit=FLAIR_FOLLOW_UP_SCAN_LIMIT
             ):
                 if conversation is None:
                     break
                 if not is_flair_request_subject(conversation.subject):
                     continue
                 if not user_replied_last(conversation):
+                    continue
+                user_update = parse_reddit_time(conversation.last_user_update)
+                if user_update is None or user_update < cutoff:
                     continue
                 key = (conversation.id, conversation.last_user_update)
                 if key in self.seen_flair_follow_ups:
@@ -803,8 +828,8 @@ class RedditBridge:
                     f"[REDDIT] Flair follow-up in {state} - {conversation.id}"
                 )
                 status = await self.process_flair_conversation(conversation)
-                if status == "not_flair" and state == "archived":
-                    # Not a flair request; bring it back so the mods see it.
+                if status == "for_mods" and state == "archived":
+                    # Not the bot's to answer; bring it back so the mods see it.
                     await conversation.unarchive()
                 if status != "retry":
                     self.seen_flair_follow_ups.add(key)
