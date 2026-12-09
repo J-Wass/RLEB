@@ -2322,6 +2322,15 @@ class RLEsportsBot(discord.Client):
             if len(tokens) == 1 or (len(tokens) == 2 and tokens[1].lower() == "help"):
                 await message.channel.send(
                     "Usage: !chat [message]\nExample: !chat What is the capital of France?"
+                    "\nUse !chat reset to start a new conversation in this channel."
+                )
+                return
+            import chat
+
+            if len(tokens) == 2 and tokens[1].lower() == "reset":
+                chat.reset_history(message.channel.id)
+                await message.channel.send(
+                    "Okay, I've forgotten our conversation in this channel."
                 )
                 return
             user_message = " ".join(tokens[1:])
@@ -2329,9 +2338,11 @@ class RLEsportsBot(discord.Client):
                 await message.channel.send("Please provide a message to send to RLEB.")
                 return
             try:
-                import chat
-
-                response = await chat.ask_claude(user_message)
+                response = await chat.ask_claude(
+                    user_message,
+                    conversation_id=message.channel.id,
+                    author=message.author.name,
+                )
                 await message.channel.send(response)
             except Exception as e:
                 await message.channel.send(f"Error: {e}")

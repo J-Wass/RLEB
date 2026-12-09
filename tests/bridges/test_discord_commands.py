@@ -205,7 +205,11 @@ class TestDiscordCommands(unittest.IsolatedAsyncioTestCase):
         # Happy path - basic usage
         mock_ask_claude.return_value = "The capital of France is Paris."
         await self._send_message("!chat What is the capital of France?")
-        mock_ask_claude.assert_awaited_once_with("What is the capital of France?")
+        mock_ask_claude.assert_awaited_once_with(
+            "What is the capital of France?",
+            conversation_id=self.mock_channel.id,
+            author="test_user",
+        )
         self.mock_channel.send.assert_awaited_with("The capital of France is Paris.")
         mock_ask_claude.reset_mock()
         self.mock_channel.reset_mock()
@@ -214,6 +218,7 @@ class TestDiscordCommands(unittest.IsolatedAsyncioTestCase):
         await self._send_message("!chat help")
         self.mock_channel.send.assert_awaited_with(
             "Usage: !chat [message]\nExample: !chat What is the capital of France?"
+            "\nUse !chat reset to start a new conversation in this channel."
         )
         mock_ask_claude.assert_not_awaited()
         self.mock_channel.reset_mock()
@@ -222,6 +227,7 @@ class TestDiscordCommands(unittest.IsolatedAsyncioTestCase):
         await self._send_message("!chat HELP")
         self.mock_channel.send.assert_awaited_with(
             "Usage: !chat [message]\nExample: !chat What is the capital of France?"
+            "\nUse !chat reset to start a new conversation in this channel."
         )
         mock_ask_claude.assert_not_awaited()
         self.mock_channel.reset_mock()
@@ -230,6 +236,7 @@ class TestDiscordCommands(unittest.IsolatedAsyncioTestCase):
         await self._send_message("!chat")
         self.mock_channel.send.assert_awaited_with(
             "Usage: !chat [message]\nExample: !chat What is the capital of France?"
+            "\nUse !chat reset to start a new conversation in this channel."
         )
         mock_ask_claude.assert_not_awaited()
         self.mock_channel.reset_mock()
@@ -237,7 +244,11 @@ class TestDiscordCommands(unittest.IsolatedAsyncioTestCase):
         # Message with spaces
         mock_ask_claude.return_value = "I can help you with that question."
         await self._send_message("!chat How do I learn Python programming?")
-        mock_ask_claude.assert_awaited_once_with("How do I learn Python programming?")
+        mock_ask_claude.assert_awaited_once_with(
+            "How do I learn Python programming?",
+            conversation_id=self.mock_channel.id,
+            author="test_user",
+        )
         self.mock_channel.send.assert_awaited_with("I can help you with that question.")
         mock_ask_claude.reset_mock()
         self.mock_channel.reset_mock()
@@ -248,6 +259,16 @@ class TestDiscordCommands(unittest.IsolatedAsyncioTestCase):
         self.mock_channel.send.assert_awaited_with("Error: API rate limit exceeded")
         mock_ask_claude.reset_mock()
         self.mock_channel.reset_mock()
+
+    @mock.patch("chat.reset_history")
+    @mock.patch("chat.ask_claude")
+    async def test_chat_reset(self, mock_ask_claude, mock_reset_history):
+        await self._send_message("!chat reset")
+        mock_reset_history.assert_called_once_with(self.mock_channel.id)
+        mock_ask_claude.assert_not_awaited()
+        self.mock_channel.send.assert_awaited_with(
+            "Okay, I've forgotten our conversation in this channel."
+        )
 
     @mock.patch("discord_bridge.diesel.get_bracket_markdown_date")
     async def test_bracket(self, mock_handle_bracket_lookup):
