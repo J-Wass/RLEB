@@ -28,6 +28,50 @@ multiflair_request_keys = [
     "multiflairrequest",
 ]
 
+# The bot account that answers flair requests.
+FLAIR_BOT_NAME = "RLMatchThreads"
+
+# How often to look for user replies in flair threads outside the New folder.
+FLAIR_FOLLOW_UP_INTERVAL_SECONDS = 60
+
+# How many of the most recent In Progress / Archived threads to look at (one API call).
+FLAIR_FOLLOW_UP_SCAN_LIMIT = 100
+
+# User replies older than this are ignored by the follow-up check.
+FLAIR_FOLLOW_UP_MAX_AGE = timedelta(days=1)
+
+
+def is_flair_request_subject(subject: str) -> bool:
+    """Whether a modmail/inbox subject marks a flair request."""
+    return subject.lower().replace(" ", "") in multiflair_request_keys
+
+
+def parse_reddit_time(value: object) -> datetime | None:
+    """Parse a modmail ISO timestamp, or None if it's missing or malformed."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def user_replied_last(conversation: ModmailConversation) -> bool:
+    """Whether the user's latest message is newer than the mods' latest activity.
+
+    Uses the listing's timestamps, so no extra API call is needed.
+    """
+    user_update = parse_reddit_time(getattr(conversation, "last_user_update", None))
+    if user_update is None:
+        return False
+    mod_update = parse_reddit_time(getattr(conversation, "last_mod_update", None))
+    if mod_update is None:
+        return True
+    return user_update > mod_update
+
 
 class RedditBridge:
     """Class to handle Reddit interactions."""
@@ -52,6 +96,13 @@ class RedditBridge:
         )
         # Store our subreddit name
         self.subreddit_name = subreddit_name
+
+        # Flair follow-ups (user replies to flair threads that have left the New folder)
+        # are checked less often than new modmail, to save API calls.
+        self.last_flair_follow_up_check = datetime.min
+        # (conversation id, last user update) pairs already handled, so a follow-up
+        # left for the mods isn't reloaded every loop.
+        self.seen_flair_follow_ups: set[tuple[str, str]] = set()
 
     # When called, it will create all async streaming tasks and add them to the event loop.
     async def start(self):
@@ -460,34 +511,11 @@ class RedditBridge:
 
                     # Handle multiflairs from subreddit.
                     subject = conversation.subject
-                    if subject.lower().replace(" ", "") in multiflair_request_keys:
-                        # Fetch full information from server
-                        await conversation.load()
-
-                        shouldSkip = False
-                        # Check to see if we have already responded to this message.
-                        for message in conversation.messages:
-                            # Check if we have responded to this message.
-                            if message.author == "RLMatchThreads":
-                                # Archive the message since the bot won't try to do anything with it.
-                                await conversation.archive()
-                                global_settings.rleb_log_info(
-                                    f"[REDDIT] Skipping triflair conversation - {conversation.id}"
-                                )
-                                shouldSkip = True
-                                break
-                        if shouldSkip:
+                    if is_flair_request_subject(subject):
+                        status = await self.process_flair_conversation(conversation)
+                        # Anything that isn't the bot's to answer is normal modmail.
+                        if status != "for_mods":
                             continue
-                        result = await self.handle_flair_request(
-                            conversation.authors[0],
-                            conversation.messages[-1].body_markdown,
-                        )
-                        # If we got an error, leave it alone so it can be tried again later.
-                        if result["Message"] == "Reddit Error":
-                            continue
-                        await conversation.reply(result["Message"])
-                        await conversation.archive()
-                        continue
 
                     # Filter modmail from removal reasons.
                     # Make sure replies to removal reasons aren't filtered (check if they have a parent).
@@ -509,6 +537,12 @@ class RedditBridge:
                     )
                     self.conversations.append(conversation)
                     await conversation.read()
+
+                if datetime.now() - self.last_flair_follow_up_check >= timedelta(
+                    seconds=FLAIR_FOLLOW_UP_INTERVAL_SECONDS
+                ):
+                    self.last_flair_follow_up_check = datetime.now()
+                    await self.check_flair_follow_ups()
 
             except prawcore.exceptions.TooManyRequests as e:
                 rate_limit_errors = min(rate_limit_errors + 1, 3)
@@ -715,6 +749,90 @@ class RedditBridge:
             global_settings.rleb_log_error(traceback.format_exc())
             global_settings.thread_crashes["asyncio"] += 1
             global_settings.last_datetime_crashed["asyncio"] = datetime.now()
+
+    async def process_flair_conversation(self, conversation: ModmailConversation) -> str:
+        """Act on a modmail conversation whose subject is a flair request.
+
+        Handles the first message, and also later replies from the user (for example a
+        corrected request after an error), wherever the conversation was filed.
+
+        Returns:
+            "handled": answered, or nothing for the bot to do.
+            "retry": Reddit error; leave it to be tried again later.
+            "for_mods": not the bot's to answer, because a human mod has taken part
+                in the thread, or it's a follow-up with no flairs in it.
+        """
+        await conversation.load()
+        messages = conversation.messages
+        if not messages:
+            return "handled"
+
+        requester = conversation.authors[0]
+        last_message = messages[-1]
+
+        if last_message.author == FLAIR_BOT_NAME:
+            # Already answered; make sure it's out of the way.
+            await conversation.archive()
+            global_settings.rleb_log_info(
+                f"[REDDIT] Skipping triflair conversation - {conversation.id}"
+            )
+            return "handled"
+
+        if any(
+            m.author != requester and m.author != FLAIR_BOT_NAME for m in messages
+        ):
+            # A human mod has taken part in this thread; leave it to them.
+            return "for_mods"
+
+        is_follow_up = any(m.author == FLAIR_BOT_NAME for m in messages)
+        if is_follow_up and not re.findall(
+            global_settings.flair_pattern, last_message.body_markdown
+        ):
+            return "for_mods"
+
+        result = await self.handle_flair_request(
+            requester, last_message.body_markdown
+        )
+        # If we got an error, leave it alone so it can be tried again later.
+        if result["Message"] == "Reddit Error":
+            return "retry"
+        await conversation.reply(result["Message"])
+        await conversation.archive()
+        return "handled"
+
+    async def check_flair_follow_ups(self) -> None:
+        """Process user replies in flair threads that are In Progress or Archived.
+
+        Only the most recent FLAIR_FOLLOW_UP_SCAN_LIMIT threads in each folder are
+        looked at, and only user replies from the last FLAIR_FOLLOW_UP_MAX_AGE.
+        """
+        cutoff = datetime.now(timezone.utc) - FLAIR_FOLLOW_UP_MAX_AGE
+        for state in ("inprogress", "archived"):
+            async for conversation in self.subreddit.modmail.conversations(
+                state=state, limit=FLAIR_FOLLOW_UP_SCAN_LIMIT
+            ):
+                if conversation is None:
+                    break
+                if not is_flair_request_subject(conversation.subject):
+                    continue
+                if not user_replied_last(conversation):
+                    continue
+                user_update = parse_reddit_time(conversation.last_user_update)
+                if user_update is None or user_update < cutoff:
+                    continue
+                key = (conversation.id, conversation.last_user_update)
+                if key in self.seen_flair_follow_ups:
+                    continue
+
+                global_settings.rleb_log_info(
+                    f"[REDDIT] Flair follow-up in {state} - {conversation.id}"
+                )
+                status = await self.process_flair_conversation(conversation)
+                if status == "for_mods" and state == "archived":
+                    # Not the bot's to answer; bring it back so the mods see it.
+                    await conversation.unarchive()
+                if status != "retry":
+                    self.seen_flair_follow_ups.add(key)
 
     async def handle_flair_request(
         self, user: asyncpraw.reddit.models.Redditor, body: str
