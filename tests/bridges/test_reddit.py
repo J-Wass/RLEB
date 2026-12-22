@@ -923,9 +923,10 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
                     path, side_effect=lambda **_: self._stream(self._request_error())
                 )
 
-                delays = await self._run_loop(method, passes=9)
+                delays = await self._run_loop(method, passes=16)
 
-                self.assertEqual(delays, [10, 20, 40, 80, 160, 320, 640, 900, 900])
+                day = 60 * 60 * 24
+                self.assertEqual(delays, [10 * 2**n for n in range(14)] + [day, day])
 
     async def test_modmail_recovers_with_backoff(self):
         conversation = MagicMock(subject="hello", read=AsyncMock())
@@ -978,6 +979,13 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(max(delays), base * 1.2)
                 self.assertGreater(len(set(delays)), 1)
 
+    def test_jitter_never_exceeds_the_cap(self):
+        backoff = StreamBackoff("x")
+        backoff.failures = 50
+        delays = [backoff.next_delay(ValueError()) for _ in range(200)]
+        self.assertLessEqual(max(delays), 60 * 60 * 24)
+        self.assertGreaterEqual(min(delays), 60 * 60 * 24 * 0.8)
+
     async def test_first_expected_failure_is_logged_as_warning(self):
         crashes = global_settings.thread_crashes["asyncio"]
         self.bridge.comment_stream = self._stream(self._request_error())
@@ -992,7 +1000,7 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
         message = self.mock_warning.call_args.args[0]
         self.assertIn("stream_verified_comments", message)
         self.assertIn("RequestException", message)
-        self.assertIn("10s", message)
+        self.assertIn("0:00:10", message)
         self.mock_error.assert_not_called()
 
         # Repeated failures still reach #bot-logs.

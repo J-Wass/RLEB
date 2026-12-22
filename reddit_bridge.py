@@ -52,11 +52,11 @@ FLAIR_FOLLOW_UP_MAX_AGE = timedelta(days=1)
 # How long a stream loop waits between normal passes.
 STREAM_POLL_SECONDS = 10
 
-# Backoff after a stream error: the base delay doubles on each consecutive failure up
-# to the cap, then +/-20% jitter is applied (so the longest wait is 1.2x the cap).
+# Backoff after a stream error: the base delay doubles on each consecutive failure,
+# with +/-20% jitter, and is never longer than the cap.
 STREAM_RATE_LIMIT_BASE_SECONDS = 60
 STREAM_ERROR_BASE_SECONDS = 10
-STREAM_BACKOFF_CAP_SECONDS = 60 * 15
+STREAM_BACKOFF_CAP_SECONDS = 60 * 60 * 24
 STREAM_BACKOFF_JITTER = 0.2
 
 # Expected errors (rate limit, server, network) are logged as warnings at first, and as
@@ -80,9 +80,8 @@ class StreamBackoff:
             else STREAM_ERROR_BASE_SECONDS
         )
         delay = min(base * 2 ** (self.failures - 1), STREAM_BACKOFF_CAP_SECONDS)
-        return delay * random.uniform(
-            1 - STREAM_BACKOFF_JITTER, 1 + STREAM_BACKOFF_JITTER
-        )
+        jitter = random.uniform(1 - STREAM_BACKOFF_JITTER, 1 + STREAM_BACKOFF_JITTER)
+        return min(delay * jitter, STREAM_BACKOFF_CAP_SECONDS)
 
     def reset(self) -> None:
         """Call after a successful pass through the stream loop."""
@@ -234,7 +233,7 @@ class RedditBridge:
         delay = backoff.next_delay(error)
         summary = (
             f"[REDDIT]: {backoff.stream_name} failed ({backoff.failures} in a row) - "
-            f"{type(error).__name__}: {error}. Retrying in {delay:.0f}s."
+            f"{type(error).__name__}: {error}. Retrying in {timedelta(seconds=round(delay))}."
         )
         expected = isinstance(
             error,
