@@ -206,7 +206,7 @@ class DataStubWithSampleData(DataStub):
     # === Remindme Methods ===
 
     def write_remindme(
-        self, user: str, message: str, elapsed_time: int, channel_id: int
+        self, user: str, message: str, elapsed_time: int, channel_id: str
     ) -> Remindme:
         remindme = Remindme(
             self._next_remindme_id,

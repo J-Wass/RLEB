@@ -18,7 +18,7 @@ def handle_flair_request(
         body (str): Text of user-sent message.
     """
     # mods can set it to anything so they can add text such as "moderator" to flair
-    if user.name in list(map(lambda x: x.name, global_settings.moderators)):  # type: ignore[attr-defined]
+    if user.name in list(map(lambda x: x.name, global_settings.moderators)):
         sub.flair.set(user, text=body, css_class="")
         rleb_log_info("REDDIT: Set mod flair for {0} to {1}".format(user.name, body))
     else:
