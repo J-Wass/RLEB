@@ -4,9 +4,11 @@ import asyncpraw
 import traceback
 import random
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from data_bridge import Data
 from datetime import datetime, timezone, timedelta
+from functools import partial
+from typing import Any
 
 import global_settings
 from global_settings import rleb_log_info
@@ -56,12 +58,19 @@ STREAM_POLL_SECONDS = 10
 # with +/-20% jitter, and is never longer than the cap.
 STREAM_RATE_LIMIT_BASE_SECONDS = 60
 STREAM_ERROR_BASE_SECONDS = 10
-STREAM_BACKOFF_CAP_SECONDS = 60 * 60 * 24
+STREAM_BACKOFF_CAP_SECONDS = 60 * 15
 STREAM_BACKOFF_JITTER = 0.2
 
 # Expected errors (rate limit, server, network) are logged as warnings at first, and as
 # errors (which go to #bot-logs) from this many failures in a row.
 STREAM_FAILURES_BEFORE_ALERT = 3
+
+# Errors that mean Reddit is unavailable or rate limiting us, so waiting should help.
+EXPECTED_REDDIT_ERRORS = (
+    prawcore.exceptions.TooManyRequests,
+    prawcore.exceptions.ServerError,
+    prawcore.exceptions.RequestException,
+)
 
 
 class StreamBackoff:
@@ -153,6 +162,9 @@ class RedditBridge:
         # (conversation id, last user update) pairs already handled, so a follow-up
         # left for the mods isn't reloaded every loop.
         self.seen_flair_follow_ups: set[tuple[str, str]] = set()
+        # (stream name, item id) of items whose unexpected failure was already logged.
+        # Modmail is retried on every pass, so it would be logged every 10s otherwise.
+        self.failed_items: set[tuple[str, str]] = set()
 
     # When called, it will create all async streaming tasks and add them to the event loop.
     async def start(self):
@@ -193,22 +205,26 @@ class RedditBridge:
 
     # An exception raised inside an asyncpraw stream closes that generator for good:
     # iterating over it again yields nothing and raises nothing. So a stream must be
-    # rebuilt after any error, always through these helpers.
+    # rebuilt after any error it raises, always through these helpers.
+    #
+    # Comments and submissions are rebuilt with skip_existing=False after an error, to
+    # pick up what was posted in the meantime. Their loops drop anything older than 5
+    # minutes, and discord_bridge drops duplicates.
 
     def _rebuild_modlog_stream(self) -> None:
         """(Re)create the stream of new mod log entries."""
         self.mod_log = self.subreddit.mod.stream.log(pause_after=0, skip_existing=True)
 
-    def _rebuild_submission_stream(self) -> None:
+    def _rebuild_submission_stream(self, skip_existing: bool = True) -> None:
         """(Re)create the stream of new submissions."""
         self.submission_stream = self.subreddit.stream.submissions(
-            pause_after=0, skip_existing=True
+            pause_after=0, skip_existing=skip_existing
         )
 
-    def _rebuild_comment_stream(self) -> None:
+    def _rebuild_comment_stream(self, skip_existing: bool = True) -> None:
         """(Re)create the stream of new comments."""
         self.comment_stream = self.subreddit.stream.comments(
-            pause_after=0, skip_existing=True
+            pause_after=0, skip_existing=skip_existing
         )
 
     def _rebuild_inbox_stream(self) -> None:
@@ -225,44 +241,70 @@ class RedditBridge:
             pause_after=0, skip_existing=True
         )
 
-    async def _recover_stream(
-        self, backoff: StreamBackoff, error: Exception, rebuild: Callable[[], None]
-    ) -> None:
-        """Rebuild a stream after an error, log the error, and wait before retrying."""
-        rebuild()
+    async def _back_off(self, backoff: StreamBackoff, error: Exception) -> None:
+        """Log a stream loop's error and wait before retrying."""
         delay = backoff.next_delay(error)
         summary = (
             f"[REDDIT]: {backoff.stream_name} failed ({backoff.failures} in a row) - "
-            f"{type(error).__name__}: {error}. Retrying in {timedelta(seconds=round(delay))}."
+            f"{type(error).__name__}: {error}. "
+            f"Retrying in {timedelta(seconds=round(delay))}."
         )
-        expected = isinstance(
-            error,
-            (
-                prawcore.exceptions.TooManyRequests,
-                prawcore.exceptions.ServerError,
-                prawcore.exceptions.RequestException,
-            ),
-        )
-        if not expected:
-            global_settings.thread_crashes["asyncio"] += 1
-            global_settings.last_datetime_crashed["asyncio"] = datetime.now()
+        if not isinstance(error, EXPECTED_REDDIT_ERRORS):
+            self._report_crash(summary, error)
+        elif backoff.failures >= STREAM_FAILURES_BEFORE_ALERT:
+            self._log_safely(global_settings.rleb_log_error, summary)
+        else:
+            self._log_safely(global_settings.rleb_log_warning, summary)
+        await asyncio.sleep(delay)
 
-        # Logging can write to the database, which may be down in the same network
-        # outage. Raising here would end the stream's task for good.
+    async def _handle_item(
+        self,
+        backoff: StreamBackoff,
+        item: Any,
+        handler: Callable[[Any], Awaitable[None]],
+    ) -> None:
+        """Run handler on one item, so that its failure doesn't affect other items.
+
+        The stream that the item came from is still healthy, so it isn't rebuilt: that
+        would drop the items still waiting in it.
+        """
+        key = (backoff.stream_name, item.id)
         try:
-            if not expected:
-                global_settings.rleb_log_error(summary)
-                global_settings.rleb_log_error(
-                    "".join(traceback.format_exception(error))
+            await handler(item)
+        except EXPECTED_REDDIT_ERRORS as e:
+            # Reddit is having trouble, so wait before going on to the next item.
+            await self._back_off(backoff, e)
+        except Exception as e:
+            if key not in self.failed_items:
+                self.failed_items.add(key)
+                self._report_crash(
+                    f"[REDDIT]: {backoff.stream_name} skipped item {item.id} - "
+                    f"{type(e).__name__}: {e}",
+                    e,
                 )
-            elif backoff.failures >= STREAM_FAILURES_BEFORE_ALERT:
-                global_settings.rleb_log_error(summary)
-            else:
-                global_settings.rleb_log_warning(summary)
+        else:
+            self.failed_items.discard(key)
+
+    def _report_crash(self, summary: str, error: Exception) -> None:
+        """Log an unexpected error with its traceback, and count it as a crash."""
+        global_settings.thread_crashes["asyncio"] += 1
+        global_settings.last_datetime_crashed["asyncio"] = datetime.now()
+        self._log_safely(global_settings.rleb_log_error, summary)
+        self._log_safely(
+            global_settings.rleb_log_error, "".join(traceback.format_exception(error))
+        )
+
+    @staticmethod
+    def _log_safely(log: Callable[[str], None], message: str) -> None:
+        """Log without raising.
+
+        Logging can write to the database, which may be down in the same network
+        outage. Raising from an error handler would end the stream's task for good.
+        """
+        try:
+            log(message)
         except Exception as log_error:
             print(f"[REDDIT]: Couldn't log stream error - {log_error}")
-
-        await asyncio.sleep(delay)
 
     async def get_comments(self):
         """Async generator that yields verified comments."""
@@ -367,10 +409,27 @@ class RedditBridge:
                     self.last_submission = datetime.now()
 
             except Exception as e:
-                await self._recover_stream(backoff, e, self._rebuild_submission_stream)
+                self._rebuild_submission_stream(skip_existing=False)
+                await self._back_off(backoff, e)
             else:
                 backoff.reset()
                 await asyncio.sleep(STREAM_POLL_SECONDS)
+
+    async def _handle_comment(self, comment: Any) -> None:
+        """Queue the comment if its author is verified."""
+        async for flair in self.subreddit.flair(comment.author):
+            if (
+                (not flair)
+                or ("flair_text" not in flair)
+                or (not flair["flair_text"])
+            ):
+                continue
+            if (
+                global_settings.verified_needle
+                in flair["flair_text"].strip().lower()
+            ):
+                self.comments.append(comment)
+                break
 
     async def stream_verified_comments(self):
         """Stream verified comments. Updates self.comments when a new verified comment is found."""
@@ -392,29 +451,57 @@ class RedditBridge:
                     # ones: it shows that the stream is alive.
                     self.last_comment = datetime.now()
 
-                    async for flair in self.subreddit.flair(comment.author):
-                        if (
-                            (not flair)
-                            or ("flair_text" not in flair)
-                            or (not flair["flair_text"])
-                        ):
-                            continue
-                        if (
-                            global_settings.verified_needle
-                            in flair["flair_text"].strip().lower()
-                        ):
-                            self.comments.append(comment)
-                            break
+                    await self._handle_item(backoff, comment, self._handle_comment)
                 # no comments at all for an hour is suspicious, rebuild in case the stream is stuck
                 if datetime.now() - self.last_comment > timedelta(hours=1):
                     self._rebuild_comment_stream()
                     self.last_comment = datetime.now()
 
             except Exception as e:
-                await self._recover_stream(backoff, e, self._rebuild_comment_stream)
+                self._rebuild_comment_stream(skip_existing=False)
+                await self._back_off(backoff, e)
             else:
                 backoff.reset()
                 await asyncio.sleep(STREAM_POLL_SECONDS)
+
+    async def _handle_inbox_message(self, unread_message: Any) -> None:
+        """Answer an inbox message if it is a flair request, and mark it as read."""
+        body = unread_message.body
+        user = unread_message.author
+
+        # if message is a flair request
+        subject = unread_message.subject.lower().replace(" ", "")
+        # Replies in a flair DM thread come in as "re: flair".
+        is_reply = subject.startswith("re:")
+        while subject.startswith("re:"):
+            subject = subject[len("re:") :]
+        # A reply only counts if it has flairs in it, so a "thanks"
+        # doesn't get an error back.
+        if subject in multiflair_request_keys and (
+            not is_reply
+            or re.findall(global_settings.flair_pattern, body)
+        ):
+            result = await self.handle_flair_request(user, body)
+            reply = result["Message"]
+            if reply == "Reddit Error":
+                # The inbox stream won't give us this message again, so
+                # ask the user to retry instead of dropping it.
+                reply = (
+                    "Reddit had a problem setting your flair. "
+                    "Please try again in a few minutes."
+                )
+            try:
+                await unread_message.reply(reply)
+            except Exception as e:
+                # e.g. the user blocked the bot or deleted their account.
+                # The flair request is already done, so this isn't a crash.
+                rleb_log_info(
+                    f"[REDDIT]: Couldn't reply to flair DM from u/{user} - "
+                    f"{type(e).__name__}: {e}"
+                )
+
+        # Mark message as read now that we have processed it.
+        await self.reddit.inbox.mark_read([unread_message])
 
     # TODO refactor
     async def process_inbox(self):
@@ -426,44 +513,12 @@ class RedditBridge:
                     if unread_message is None:
                         break
 
-                    body = unread_message.body
-                    user = unread_message.author
-
-                    # if message is a flair request
-                    subject = unread_message.subject.lower().replace(" ", "")
-                    # Replies in a flair DM thread come in as "re: flair".
-                    is_reply = subject.startswith("re:")
-                    while subject.startswith("re:"):
-                        subject = subject[len("re:") :]
-                    # A reply only counts if it has flairs in it, so a "thanks"
-                    # doesn't get an error back.
-                    if subject in multiflair_request_keys and (
-                        not is_reply
-                        or re.findall(global_settings.flair_pattern, body)
-                    ):
-                        result = await self.handle_flair_request(user, body)
-                        reply = result["Message"]
-                        if reply == "Reddit Error":
-                            # The inbox stream won't give us this message again, so
-                            # ask the user to retry instead of dropping it.
-                            reply = (
-                                "Reddit had a problem setting your flair. "
-                                "Please try again in a few minutes."
-                            )
-                        try:
-                            await unread_message.reply(reply)
-                        except Exception as e:
-                            # e.g. the user blocked the bot or deleted their account.
-                            # The flair request is already done, so this isn't a crash.
-                            rleb_log_info(
-                                f"[REDDIT]: Couldn't reply to flair DM from u/{user} - "
-                                f"{type(e).__name__}: {e}"
-                            )
-
-                    # Mark message as read now that we have processed it.
-                    await self.reddit.inbox.mark_read([unread_message])
+                    await self._handle_item(
+                        backoff, unread_message, self._handle_inbox_message
+                    )
             except Exception as e:
-                await self._recover_stream(backoff, e, self._rebuild_inbox_stream)
+                self._rebuild_inbox_stream()
+                await self._back_off(backoff, e)
             else:
                 backoff.reset()
                 await asyncio.sleep(STREAM_POLL_SECONDS)
@@ -494,10 +549,42 @@ class RedditBridge:
                     self.last_modlog = datetime.now()
 
             except Exception as e:
-                await self._recover_stream(backoff, e, self._rebuild_modlog_stream)
+                self._rebuild_modlog_stream()
+                await self._back_off(backoff, e)
             else:
                 backoff.reset()
                 await asyncio.sleep(STREAM_POLL_SECONDS)
+
+    async def _handle_modmail(self, conversation: ModmailConversation) -> None:
+        """Answer a modmail conversation if it is a flair request, or queue it."""
+        # Handle multiflairs from subreddit.
+        subject = conversation.subject
+        if is_flair_request_subject(subject):
+            status = await self.process_flair_conversation(conversation)
+            # Anything that isn't the bot's to answer is normal modmail.
+            if status != "for_mods":
+                return
+
+        # Filter modmail from removal reasons.
+        # Make sure replies to removal reasons aren't filtered (check if they have a parent).
+        if subject in {
+            "Your comment was removed from /r/RocketLeagueEsports",
+            "Your comment from RocketLeagueEsports was removed",
+            "Your submission was removed from /r/RocketLeagueEsports",
+            "Your post from RocketLeagueEsports was removed",
+        }:
+            await conversation.load()
+            if len(conversation.messages) == 1:
+                return
+        # if we have already marked the message as read, we can skip it in the future.
+        if conversation.last_unread == None:
+            return
+
+        global_settings.rleb_log_info(
+            f"[REDDIT]: Modmail - {conversation.id} adding to queue."
+        )
+        self.conversations.append(conversation)
+        await conversation.read()
 
     # TODO refactor
     async def stream_modmail(self):
@@ -514,43 +601,17 @@ class RedditBridge:
                         break
                     self.last_modmail = datetime.now()
 
-                    # Handle multiflairs from subreddit.
-                    subject = conversation.subject
-                    if is_flair_request_subject(subject):
-                        status = await self.process_flair_conversation(conversation)
-                        # Anything that isn't the bot's to answer is normal modmail.
-                        if status != "for_mods":
-                            continue
-
-                    # Filter modmail from removal reasons.
-                    # Make sure replies to removal reasons aren't filtered (check if they have a parent).
-                    if subject in {
-                        "Your comment was removed from /r/RocketLeagueEsports",
-                        "Your comment from RocketLeagueEsports was removed",
-                        "Your submission was removed from /r/RocketLeagueEsports",
-                        "Your post from RocketLeagueEsports was removed",
-                    }:
-                        await conversation.load()
-                        if len(conversation.messages) == 1:
-                            continue
-                    # if we have already marked the message as read, we can skip it in the future.
-                    if conversation.last_unread == None:
-                        continue
-
-                    global_settings.rleb_log_info(
-                        f"[REDDIT]: Modmail - {conversation.id} adding to queue."
-                    )
-                    self.conversations.append(conversation)
-                    await conversation.read()
+                    await self._handle_item(backoff, conversation, self._handle_modmail)
 
                 if datetime.now() - self.last_flair_follow_up_check >= timedelta(
                     seconds=FLAIR_FOLLOW_UP_INTERVAL_SECONDS
                 ):
                     self.last_flair_follow_up_check = datetime.now()
-                    await self.check_flair_follow_ups()
+                    await self.check_flair_follow_ups(backoff)
 
             except Exception as e:
-                await self._recover_stream(backoff, e, self._rebuild_modmail_stream)
+                self._rebuild_modmail_stream()
+                await self._back_off(backoff, e)
             else:
                 backoff.reset()
                 await asyncio.sleep(STREAM_POLL_SECONDS)
@@ -778,12 +839,15 @@ class RedditBridge:
         await conversation.archive()
         return "handled"
 
-    async def check_flair_follow_ups(self) -> None:
+    async def check_flair_follow_ups(
+        self, backoff: StreamBackoff | None = None
+    ) -> None:
         """Process user replies in flair threads that are In Progress or Archived.
 
         Only the most recent FLAIR_FOLLOW_UP_SCAN_LIMIT threads in each folder are
         looked at, and only user replies from the last FLAIR_FOLLOW_UP_MAX_AGE.
         """
+        backoff = backoff or StreamBackoff("check_flair_follow_ups")
         cutoff = datetime.now(timezone.utc) - FLAIR_FOLLOW_UP_MAX_AGE
         for state in ("inprogress", "archived"):
             async for conversation in self.subreddit.modmail.conversations(
@@ -802,15 +866,25 @@ class RedditBridge:
                 if key in self.seen_flair_follow_ups:
                     continue
 
-                global_settings.rleb_log_info(
-                    f"[REDDIT] Flair follow-up in {state} - {conversation.id}"
+                await self._handle_item(
+                    backoff, conversation, partial(self._handle_flair_follow_up, state)
                 )
-                status = await self.process_flair_conversation(conversation)
-                if status == "for_mods" and state == "archived":
-                    # Not the bot's to answer; bring it back so the mods see it.
-                    await conversation.unarchive()
-                if status != "retry":
-                    self.seen_flair_follow_ups.add(key)
+
+    async def _handle_flair_follow_up(
+        self, state: str, conversation: ModmailConversation
+    ) -> None:
+        """Process one user reply in a flair thread outside the New folder."""
+        global_settings.rleb_log_info(
+            f"[REDDIT] Flair follow-up in {state} - {conversation.id}"
+        )
+        status = await self.process_flair_conversation(conversation)
+        if status == "for_mods" and state == "archived":
+            # Not the bot's to answer; bring it back so the mods see it.
+            await conversation.unarchive()
+        if status != "retry":
+            self.seen_flair_follow_ups.add(
+                (conversation.id, conversation.last_user_update)
+            )
 
     async def handle_flair_request(
         self, user: asyncpraw.reddit.models.Redditor, body: str

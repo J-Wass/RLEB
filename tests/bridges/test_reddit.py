@@ -912,7 +912,11 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
 
                     await self._run_loop(method, passes=2)
 
-                    factory.assert_called_once_with(pause_after=0, skip_existing=True)
+                    # Comments and submissions catch up on what they missed.
+                    catch_up = attribute in ("comment_stream", "submission_stream")
+                    factory.assert_called_once_with(
+                        pause_after=0, skip_existing=not catch_up
+                    )
                     self.assertIs(getattr(self.bridge, attribute), fresh)
 
     async def test_delay_grows_and_is_capped(self):
@@ -923,10 +927,9 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
                     path, side_effect=lambda **_: self._stream(self._request_error())
                 )
 
-                delays = await self._run_loop(method, passes=16)
+                delays = await self._run_loop(method, passes=9)
 
-                day = 60 * 60 * 24
-                self.assertEqual(delays, [10 * 2**n for n in range(14)] + [day, day])
+                self.assertEqual(delays, [10, 20, 40, 80, 160, 320, 640, 900, 900])
 
     async def test_modmail_recovers_with_backoff(self):
         conversation = MagicMock(subject="hello", read=AsyncMock())
@@ -964,6 +967,91 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delays, [10, 20, 10, 10, 10])
         self.assertIn("(1 in a row)", self.mock_warning.call_args.args[0])
 
+    async def test_bad_modmail_conversation_does_not_block_the_rest(self):
+        forbidden = self._response_error(prawcore.exceptions.Forbidden, 403)
+        before = MagicMock(subject="hello", read=AsyncMock())
+        bad = MagicMock(subject="flair", load=AsyncMock(side_effect=forbidden))
+        after = MagicMock(subject="hello", read=AsyncMock())
+        self.bridge.last_flair_follow_up_check = datetime.now()
+        self.bridge.subreddit.modmail.conversations = MagicMock(
+            side_effect=lambda **_: self._stream(before, bad, after)
+        )
+
+        with patch.dict(global_settings.thread_crashes, {"asyncio": 0}):
+            delays = await self._run_loop("stream_modmail", passes=6)
+            self.assertEqual(global_settings.thread_crashes["asyncio"], 1)
+
+        self.assertEqual(delays, [10] * 6)
+        self.assertEqual(self.bridge.conversations, [before, after] * 6)
+        # Logged once (summary and traceback), not on every pass.
+        self.assertEqual(self.mock_error.call_count, 2)
+
+    async def test_bad_flair_follow_up_does_not_block_the_rest(self):
+        bad, good = (
+            MagicMock(subject="flair", last_user_update=_ago(1), last_mod_update=None)
+            for _ in range(2)
+        )
+        self.bridge.subreddit.modmail.conversations = MagicMock(
+            side_effect=[self._stream(bad, good, None), self._stream()]
+        )
+        self.bridge.process_flair_conversation = AsyncMock(
+            side_effect=[ValueError("boom"), "handled"]
+        )
+
+        await self.bridge.check_flair_follow_ups()
+
+        self.assertEqual(
+            self.bridge.seen_flair_follow_ups, {(good.id, good.last_user_update)}
+        )
+
+    async def test_item_error_keeps_the_rest_of_the_batch(self):
+        """The stream is still healthy, so it must not be rebuilt."""
+        cases = [
+            (self._request_error(), [10, 10]),
+            (
+                self._response_error(prawcore.exceptions.TooManyRequests, 429),
+                [60, 10],
+            ),
+            (ValueError("unexpected"), [10, 10]),
+        ]
+        for error, expected_delays in cases:
+            with self.subTest(loop="comments", error=type(error).__name__):
+                bad, good = self._verified_comment(), self._verified_comment()
+
+                async def flair(author):
+                    if author is bad.author:
+                        raise error
+                    yield {"flair_text": "verified pro"}
+
+                self.bridge.subreddit.flair = flair
+                self.bridge.comments = []
+                self.bridge.comment_stream = self._stream(bad, good)
+                factory = self._set_factory("subreddit.stream.comments")
+
+                delays = await self._run_loop("stream_verified_comments", passes=2)
+
+                self.assertEqual(self.bridge.comments, [good])
+                self.assertEqual(delays, expected_delays)
+                factory.assert_not_called()
+
+            with self.subTest(loop="inbox", error=type(error).__name__):
+                messages = [
+                    MagicMock(subject="flair", body=":a:", reply=AsyncMock())
+                    for _ in range(2)
+                ]
+                self.bridge.handle_flair_request = AsyncMock(
+                    return_value={"Message": "done"}
+                )
+                self.mock_reddit.inbox.mark_read = AsyncMock(side_effect=[error, None])
+                self.bridge.inbox_stream = self._stream(*messages)
+                factory = self._set_factory("reddit.inbox.stream")
+
+                delays = await self._run_loop("process_inbox", passes=2)
+
+                messages[1].reply.assert_awaited_once_with("done")
+                self.assertEqual(delays, expected_delays)
+                factory.assert_not_called()
+
     def test_backoff_base_depends_on_error_and_has_jitter(self):
         rate_limit = self._response_error(prawcore.exceptions.TooManyRequests, 429)
         server = self._response_error(prawcore.exceptions.ServerError, 503)
@@ -983,8 +1071,8 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
         backoff = StreamBackoff("x")
         backoff.failures = 50
         delays = [backoff.next_delay(ValueError()) for _ in range(200)]
-        self.assertLessEqual(max(delays), 60 * 60 * 24)
-        self.assertGreaterEqual(min(delays), 60 * 60 * 24 * 0.8)
+        self.assertLessEqual(max(delays), 60 * 15)
+        self.assertGreaterEqual(min(delays), 60 * 15 * 0.8)
 
     async def test_first_expected_failure_is_logged_as_warning(self):
         crashes = global_settings.thread_crashes["asyncio"]
