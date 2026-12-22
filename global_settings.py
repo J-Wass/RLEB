@@ -331,6 +331,11 @@ def rleb_log_info(message: str, should_flush: bool = False) -> None:
     _rleb_log("INFO: {0}".format(message), should_flush=should_flush)
 
 
+def rleb_log_warning(message: str) -> None:
+    """Log a warning. Unlike errors, warnings aren't sent to Discord."""
+    _rleb_log("WARNING: {0}".format(message))
+
+
 def rleb_log_error(message: str) -> None:
     """Log an error message."""
     _rleb_log("ERROR: {0}".format(message), should_flush=True)

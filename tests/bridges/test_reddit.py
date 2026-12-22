@@ -8,7 +8,9 @@ import asyncio
 # Add parent directory to path so we can import modules
 sys.path.append(os.path.dirname(os.path.realpath(__file__)) + "/../..")
 
-from reddit_bridge import RedditBridge, multiflair_request_keys
+import asyncprawcore as prawcore
+
+from reddit_bridge import RedditBridge, StreamBackoff, multiflair_request_keys
 import global_settings
 
 
@@ -24,6 +26,7 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
 
         # Mock global settings
         self.mock_settings = patch("global_settings.rleb_log_info").start()
+        self.mock_warning = patch("global_settings.rleb_log_warning").start()
         self.mock_error = patch("global_settings.rleb_log_error").start()
 
         # Mock the Data singleton used in handle_flair_request
@@ -824,3 +827,216 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
         count = await self.bridge.get_modqueue_count()
         self.assertEqual(count, 2)
 
+    # --- Stream recovery ---
+
+    # loop method, bridge attribute holding the stream, path of the mocked factory
+    STREAMS = [
+        (
+            "stream_new_submissions",
+            "submission_stream",
+            "subreddit.stream.submissions",
+        ),
+        ("stream_verified_comments", "comment_stream", "subreddit.stream.comments"),
+        ("process_inbox", "inbox_stream", "reddit.inbox.stream"),
+        ("stream_modlog", "mod_log", "subreddit.mod.stream.log"),
+    ]
+
+    @staticmethod
+    def _request_error():
+        return prawcore.exceptions.RequestException(OSError("no network"), (), {})
+
+    @staticmethod
+    def _response_error(cls, status):
+        return cls(MagicMock(status=status, headers={}))
+
+    @staticmethod
+    def _stream(*items):
+        """A real async generator, so raising an item closes it like asyncpraw's."""
+
+        async def gen():
+            for item in items:
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+            while True:
+                yield None
+
+        return gen()
+
+    def _set_factory(self, path, **kwargs):
+        *parents, name = path.split(".")
+        target = self.bridge
+        for parent in parents:
+            target = getattr(target, parent)
+        factory = MagicMock(**kwargs)
+        setattr(target, name, factory)
+        return factory
+
+    async def _run_loop(self, method, passes):
+        """Run a stream loop for some passes, without jitter. Returns its sleeps."""
+        delays = []
+
+        async def fake_sleep(delay, *args):
+            delays.append(delay)
+            if len(delays) >= passes:
+                raise asyncio.CancelledError
+
+        with (
+            patch("reddit_bridge.asyncio.sleep", fake_sleep),
+            patch("reddit_bridge.random.uniform", return_value=1),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await getattr(self.bridge, method)()
+        return delays
+
+    def _verified_comment(self):
+        async def flair(author):
+            yield {"flair_text": "verified pro"}
+
+        self.bridge.subreddit.flair = flair
+        return MagicMock(created_utc=datetime.now().timestamp())
+
+    async def test_streams_are_replaced_after_any_error(self):
+        errors = [
+            self._request_error(),
+            self._response_error(prawcore.exceptions.TooManyRequests, 429),
+            self._response_error(prawcore.exceptions.ServerError, 503),
+            ValueError("unexpected"),
+        ]
+        for method, attribute, path in self.STREAMS:
+            for error in errors:
+                with self.subTest(method=method, error=type(error).__name__):
+                    dead, fresh = self._stream(error), self._stream()
+                    setattr(self.bridge, attribute, dead)
+                    factory = self._set_factory(path, return_value=fresh)
+
+                    await self._run_loop(method, passes=2)
+
+                    factory.assert_called_once_with(pause_after=0, skip_existing=True)
+                    self.assertIs(getattr(self.bridge, attribute), fresh)
+
+    async def test_delay_grows_and_is_capped(self):
+        for method, attribute, path in self.STREAMS:
+            with self.subTest(method=method):
+                setattr(self.bridge, attribute, self._stream(self._request_error()))
+                self._set_factory(
+                    path, side_effect=lambda **_: self._stream(self._request_error())
+                )
+
+                delays = await self._run_loop(method, passes=9)
+
+                self.assertEqual(delays, [10, 20, 40, 80, 160, 320, 640, 900, 900])
+
+    async def test_modmail_recovers_with_backoff(self):
+        conversation = MagicMock(subject="hello", read=AsyncMock())
+        self.bridge.last_flair_follow_up_check = datetime.now()
+        self.bridge.subreddit.modmail.conversations = MagicMock(
+            side_effect=[
+                self._stream(self._request_error()),
+                self._stream(self._request_error()),
+                self._stream(conversation, None),
+            ]
+        )
+        self._set_factory("subreddit.mod.stream.modmail_conversations")
+
+        delays = await self._run_loop("stream_modmail", passes=3)
+
+        self.assertEqual(delays, [10, 20, 10])
+        self.assertEqual(self.bridge.conversations, [conversation])
+
+    async def test_comments_keep_flowing_after_recovery(self):
+        before, after, later = (self._verified_comment() for _ in range(3))
+        self.bridge.comment_stream = self._stream(before, self._request_error())
+        self._set_factory(
+            "subreddit.stream.comments",
+            side_effect=[
+                self._stream(self._request_error()),
+                self._stream(after, None, later, None, self._request_error()),
+                self._stream(),
+            ],
+        )
+
+        delays = await self._run_loop("stream_verified_comments", passes=5)
+
+        self.assertEqual(self.bridge.comments, [before, after, later])
+        # Two failures, two good passes, then the backoff starts over.
+        self.assertEqual(delays, [10, 20, 10, 10, 10])
+        self.assertIn("(1 in a row)", self.mock_warning.call_args.args[0])
+
+    def test_backoff_base_depends_on_error_and_has_jitter(self):
+        rate_limit = self._response_error(prawcore.exceptions.TooManyRequests, 429)
+        server = self._response_error(prawcore.exceptions.ServerError, 503)
+        for error, base in [
+            (rate_limit, 60),
+            (server, 10),
+            (self._request_error(), 10),
+            (ValueError(), 10),
+        ]:
+            with self.subTest(error=type(error).__name__):
+                delays = [StreamBackoff("x").next_delay(error) for _ in range(200)]
+                self.assertGreaterEqual(min(delays), base * 0.8)
+                self.assertLessEqual(max(delays), base * 1.2)
+                self.assertGreater(len(set(delays)), 1)
+
+    async def test_first_expected_failure_is_logged_as_warning(self):
+        crashes = global_settings.thread_crashes["asyncio"]
+        self.bridge.comment_stream = self._stream(self._request_error())
+        self._set_factory(
+            "subreddit.stream.comments",
+            side_effect=lambda **_: self._stream(self._request_error()),
+        )
+
+        await self._run_loop("stream_verified_comments", passes=1)
+
+        self.mock_warning.assert_called_once()
+        message = self.mock_warning.call_args.args[0]
+        self.assertIn("stream_verified_comments", message)
+        self.assertIn("RequestException", message)
+        self.assertIn("10s", message)
+        self.mock_error.assert_not_called()
+
+        # Repeated failures still reach #bot-logs.
+        self.bridge.comment_stream = self._stream(self._request_error())
+        await self._run_loop("stream_verified_comments", passes=3)
+        self.mock_error.assert_called_once()
+        self.assertEqual(global_settings.thread_crashes["asyncio"], crashes)
+
+    async def test_unexpected_failure_is_logged_and_counted_as_crash(self):
+        self.bridge.comment_stream = self._stream(ValueError("boom"))
+        self._set_factory("subreddit.stream.comments", return_value=self._stream())
+
+        with patch.dict(global_settings.thread_crashes, {"asyncio": 0}):
+            await self._run_loop("stream_verified_comments", passes=2)
+            self.assertEqual(global_settings.thread_crashes["asyncio"], 1)
+
+        logged = "".join(call.args[0] for call in self.mock_error.call_args_list)
+        self.assertIn("Traceback", logged)
+        self.assertIn("ValueError: boom", logged)
+
+    async def test_logging_failure_does_not_end_the_loop(self):
+        """Logs are written to the database, which may be down too."""
+        comment = self._verified_comment()
+        self.mock_warning.side_effect = OSError("database unreachable")
+        self.bridge.comment_stream = self._stream(self._request_error())
+        self._set_factory(
+            "subreddit.stream.comments", return_value=self._stream(comment)
+        )
+
+        await self._run_loop("stream_verified_comments", passes=2)
+
+        self.assertEqual(self.bridge.comments, [comment])
+
+    async def test_quiet_streams_are_rebuilt_after_an_hour(self):
+        start = datetime.now()
+        for method, attribute, path in self.STREAMS:
+            if method == "process_inbox":
+                continue  # A quiet inbox is normal; it has no hourly rebuild.
+            for minutes, rebuilds in [(59, 0), (61, 1)]:
+                with self.subTest(method=method, minutes=minutes):
+                    setattr(self.bridge, attribute, self._stream())
+                    factory = self._set_factory(path, return_value=self._stream())
+                    with patch("reddit_bridge.datetime", wraps=datetime) as clock:
+                        later = start + timedelta(minutes=minutes)
+                        clock.now.side_effect = [start] + [later] * 5
+                        await self._run_loop(method, passes=1)
+                    self.assertEqual(factory.call_count, rebuilds)

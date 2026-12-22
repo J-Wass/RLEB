@@ -4,6 +4,7 @@ import asyncpraw
 import traceback
 import random
 import re
+from collections.abc import Callable
 from data_bridge import Data
 from datetime import datetime, timezone, timedelta
 
@@ -47,6 +48,45 @@ FLAIR_FOLLOW_UP_SCAN_LIMIT = 100
 
 # User replies older than this are ignored by the follow-up check.
 FLAIR_FOLLOW_UP_MAX_AGE = timedelta(days=1)
+
+# How long a stream loop waits between normal passes.
+STREAM_POLL_SECONDS = 10
+
+# Backoff after a stream error: the base delay doubles on each consecutive failure up
+# to the cap, then +/-20% jitter is applied (so the longest wait is 1.2x the cap).
+STREAM_RATE_LIMIT_BASE_SECONDS = 60
+STREAM_ERROR_BASE_SECONDS = 10
+STREAM_BACKOFF_CAP_SECONDS = 60 * 15
+STREAM_BACKOFF_JITTER = 0.2
+
+# Expected errors (rate limit, server, network) are logged as warnings at first, and as
+# errors (which go to #bot-logs) from this many failures in a row.
+STREAM_FAILURES_BEFORE_ALERT = 3
+
+
+class StreamBackoff:
+    """Counts a stream's consecutive failures and works out how long to wait."""
+
+    def __init__(self, stream_name: str):
+        self.stream_name = stream_name
+        self.failures = 0
+
+    def next_delay(self, error: Exception) -> float:
+        """Record a failure and return the number of seconds to wait before retrying."""
+        self.failures += 1
+        base = (
+            STREAM_RATE_LIMIT_BASE_SECONDS
+            if isinstance(error, prawcore.exceptions.TooManyRequests)
+            else STREAM_ERROR_BASE_SECONDS
+        )
+        delay = min(base * 2 ** (self.failures - 1), STREAM_BACKOFF_CAP_SECONDS)
+        return delay * random.uniform(
+            1 - STREAM_BACKOFF_JITTER, 1 + STREAM_BACKOFF_JITTER
+        )
+
+    def reset(self) -> None:
+        """Call after a successful pass through the stream loop."""
+        self.failures = 0
 
 
 def is_flair_request_subject(subject: str) -> bool:
@@ -122,31 +162,18 @@ class RedditBridge:
 
         await self.subreddit.load()
 
-        # Streams all new mod log entries
-        self.mod_log = self.subreddit.mod.stream.log(
-            pause_after=0,
-            skip_existing=True,
-        )
+        self._rebuild_modlog_stream()
         self.last_modlog = datetime.now()
 
-        # Streams all new submissions from the subreddit.
-        self.submission_stream = self.subreddit.stream.submissions(
-            pause_after=0, skip_existing=True
-        )
+        self._rebuild_submission_stream()
         self.last_submission = datetime.now()
 
-        # Streams all new comments from the subreddit
-        self.comment_stream = self.subreddit.stream.comments(
-            pause_after=0, skip_existing=True
-        )
+        self._rebuild_comment_stream()
         self.last_comment = datetime.now()
 
-        # Streams all new inbox messages
-        self.inbox_stream = self.reddit.inbox.stream(pause_after=0, skip_existing=True)
-        # Streams all new modmail entries
-        self.modmail_stream = self.subreddit.mod.stream.modmail_conversations(
-            pause_after=0, skip_existing=True
-        )
+        self._rebuild_inbox_stream()
+
+        self._rebuild_modmail_stream()
         self.last_modmail = datetime.now()
 
         self.comments = []
@@ -164,6 +191,79 @@ class RedditBridge:
         self.event_loop.create_task(self.process_inbox())
         self.event_loop.create_task(self.stream_modlog())
         self.event_loop.create_task(self.stream_modmail())
+
+    # An exception raised inside an asyncpraw stream closes that generator for good:
+    # iterating over it again yields nothing and raises nothing. So a stream must be
+    # rebuilt after any error, always through these helpers.
+
+    def _rebuild_modlog_stream(self) -> None:
+        """(Re)create the stream of new mod log entries."""
+        self.mod_log = self.subreddit.mod.stream.log(pause_after=0, skip_existing=True)
+
+    def _rebuild_submission_stream(self) -> None:
+        """(Re)create the stream of new submissions."""
+        self.submission_stream = self.subreddit.stream.submissions(
+            pause_after=0, skip_existing=True
+        )
+
+    def _rebuild_comment_stream(self) -> None:
+        """(Re)create the stream of new comments."""
+        self.comment_stream = self.subreddit.stream.comments(
+            pause_after=0, skip_existing=True
+        )
+
+    def _rebuild_inbox_stream(self) -> None:
+        """(Re)create the stream of new inbox messages."""
+        self.inbox_stream = self.reddit.inbox.stream(pause_after=0, skip_existing=True)
+
+    def _rebuild_modmail_stream(self) -> None:
+        """(Re)create the stream of new modmail conversations.
+
+        stream_modmail() doesn't read this stream; it requests a fresh listing on
+        every pass, so it can't get stuck on a closed generator.
+        """
+        self.modmail_stream = self.subreddit.mod.stream.modmail_conversations(
+            pause_after=0, skip_existing=True
+        )
+
+    async def _recover_stream(
+        self, backoff: StreamBackoff, error: Exception, rebuild: Callable[[], None]
+    ) -> None:
+        """Rebuild a stream after an error, log the error, and wait before retrying."""
+        rebuild()
+        delay = backoff.next_delay(error)
+        summary = (
+            f"[REDDIT]: {backoff.stream_name} failed ({backoff.failures} in a row) - "
+            f"{type(error).__name__}: {error}. Retrying in {delay:.0f}s."
+        )
+        expected = isinstance(
+            error,
+            (
+                prawcore.exceptions.TooManyRequests,
+                prawcore.exceptions.ServerError,
+                prawcore.exceptions.RequestException,
+            ),
+        )
+        if not expected:
+            global_settings.thread_crashes["asyncio"] += 1
+            global_settings.last_datetime_crashed["asyncio"] = datetime.now()
+
+        # Logging can write to the database, which may be down in the same network
+        # outage. Raising here would end the stream's task for good.
+        try:
+            if not expected:
+                global_settings.rleb_log_error(summary)
+                global_settings.rleb_log_error(
+                    "".join(traceback.format_exception(error))
+                )
+            elif backoff.failures >= STREAM_FAILURES_BEFORE_ALERT:
+                global_settings.rleb_log_error(summary)
+            else:
+                global_settings.rleb_log_warning(summary)
+        except Exception as log_error:
+            print(f"[REDDIT]: Couldn't log stream error - {log_error}")
+
+        await asyncio.sleep(delay)
 
     async def get_comments(self):
         """Async generator that yields verified comments."""
@@ -240,9 +340,7 @@ class RedditBridge:
     async def stream_new_submissions(self):
         """Stream subreddit submissions. Will add new submissions to self.submissions list."""
         self.last_submission = datetime.now()
-        rate_limit_errors = 0
-        server_error_count = 0
-        request_error_count = 0
+        backoff = StreamBackoff("stream_new_submissions")
         while True:
             try:
                 # This will check for any new submissions and add them to self.submissions list
@@ -266,54 +364,19 @@ class RedditBridge:
 
                 # reddit submission stream is historically fragile, rebuild it every hour just to clear any reddit bugs
                 if datetime.now() - self.last_submission > timedelta(hours=1):
-                    self.submission_stream = self.subreddit.stream.submissions(
-                        pause_after=0, skip_existing=True
-                    )
+                    self._rebuild_submission_stream()
                     self.last_submission = datetime.now()
 
-            except prawcore.exceptions.TooManyRequests as e:
-                rate_limit_errors = min(rate_limit_errors + 1, 3)
-                if rate_limit_errors >= 3:
-                    global_settings.rleb_log_error(
-                        f"[REDDIT]: stream_new_submissions() -> {str(e)}"
-                    )
-                await asyncio.sleep(60 * 11 * (2 ** (rate_limit_errors - 1)))
-            except prawcore.exceptions.ServerError:
-                server_error_count = min(server_error_count + 1, 3)
-                self.submission_stream = self.subreddit.stream.submissions(
-                    pause_after=0, skip_existing=True
-                )
-                await asyncio.sleep(10 * (2 ** (server_error_count - 1)))  # Reddit server borked, try again
-                pass
-            except prawcore.exceptions.RequestException as e:
-                request_error_count = min(request_error_count + 1, 3)
-                if request_error_count >= 3:
-                    global_settings.rleb_log_error(
-                        f"[REDDIT]: stream_new_submissions() -> {str(e)}"
-                    )
-                await asyncio.sleep(60 * (2 ** (request_error_count - 1)))  # timeout error, just wait awhile and try again
             except Exception as e:
-                self.submission_stream = self.subreddit.stream.submissions(
-                    pause_after=0, skip_existing=True
-                )
-                global_settings.rleb_log_error(
-                    f"[REDDIT]: Streaming new submissions failed - {str(e)}"
-                )
-                global_settings.rleb_log_error(traceback.format_exc())
-                global_settings.thread_crashes["asyncio"] += 1
-                global_settings.last_datetime_crashed["asyncio"] = datetime.now()
+                await self._recover_stream(backoff, e, self._rebuild_submission_stream)
             else:
-                rate_limit_errors = 0
-                server_error_count = 0
-                request_error_count = 0
-            await asyncio.sleep(10)
+                backoff.reset()
+                await asyncio.sleep(STREAM_POLL_SECONDS)
 
     async def stream_verified_comments(self):
         """Stream verified comments. Updates self.comments when a new verified comment is found."""
         self.last_comment = datetime.now()
-        rate_limit_errors = 0
-        server_error_count = 0
-        request_error_count = 0
+        backoff = StreamBackoff("stream_verified_comments")
         while True:
             try:
                 async for comment in self.comment_stream:
@@ -326,6 +389,8 @@ class RedditBridge:
                         > 60 * 5
                     ):
                         continue
+                    # Deliberately updated for every recent comment, not just verified
+                    # ones: it shows that the stream is alive.
                     self.last_comment = datetime.now()
 
                     async for flair in self.subreddit.flair(comment.author):
@@ -341,55 +406,21 @@ class RedditBridge:
                         ):
                             self.comments.append(comment)
                             break
-                if self.last_comment - datetime.now() > timedelta(hours=1):
-                    self.comment_stream = self.subreddit.stream.comments(
-                        pause_after=0, skip_existing=True
-                    )
+                # no comments at all for an hour is suspicious, rebuild in case the stream is stuck
+                if datetime.now() - self.last_comment > timedelta(hours=1):
+                    self._rebuild_comment_stream()
                     self.last_comment = datetime.now()
 
-            except prawcore.exceptions.TooManyRequests as e:
-                rate_limit_errors = min(rate_limit_errors + 1, 3)
-                if rate_limit_errors >= 3:
-                    global_settings.rleb_log_error(
-                        f"[REDDIT]: stream_verified_comments() -> {str(e)}"
-                    )
-                await asyncio.sleep(60 * 11 * (2 ** (rate_limit_errors - 1)))
-            except prawcore.exceptions.ServerError:
-                server_error_count = min(server_error_count + 1, 3)
-                self.comment_stream = self.subreddit.stream.comments(
-                    pause_after=0, skip_existing=True
-                )
-                await asyncio.sleep(10 * (2 ** (server_error_count - 1)))  # Reddit server borked, try again
-                pass
-            except prawcore.exceptions.RequestException as e:
-                request_error_count = min(request_error_count + 1, 3)
-                if request_error_count >= 3:
-                    global_settings.rleb_log_error(
-                        f"[REDDIT]: stream_verified_comments() -> {str(e)}"
-                    )
-                await asyncio.sleep(60 * (2 ** (request_error_count - 1)))  # timeout error, just wait awhile and try again
             except Exception as e:
-                self.comment_stream = self.subreddit.stream.comments(
-                    pause_after=0, skip_existing=True
-                )
-                global_settings.rleb_log_error(
-                    f"[REDDIT]: Streaming new verified comments failed - {str(e)}"
-                )
-                global_settings.rleb_log_error(traceback.format_exc())
-                global_settings.thread_crashes["asyncio"] += 1
-                global_settings.last_datetime_crashed["asyncio"] = datetime.now()
+                await self._recover_stream(backoff, e, self._rebuild_comment_stream)
             else:
-                rate_limit_errors = 0
-                server_error_count = 0
-                request_error_count = 0
-            await asyncio.sleep(10)
+                backoff.reset()
+                await asyncio.sleep(STREAM_POLL_SECONDS)
 
     # TODO refactor
     async def process_inbox(self):
         """Process inbox messages, handling flair requests."""
-        rate_limit_errors = 0
-        server_error_count = 0
-        request_error_count = 0
+        backoff = StreamBackoff("process_inbox")
         while True:
             try:
                 async for unread_message in self.inbox_stream:
@@ -432,45 +463,16 @@ class RedditBridge:
 
                     # Mark message as read now that we have processed it.
                     await self.reddit.inbox.mark_read([unread_message])
-            except prawcore.exceptions.TooManyRequests as e:
-                rate_limit_errors = min(rate_limit_errors + 1, 3)
-                if rate_limit_errors >= 3:
-                    global_settings.rleb_log_error(f"[REDDIT]: process_inbox() -> {str(e)}")
-                await asyncio.sleep(60 * 11 * (2 ** (rate_limit_errors - 1)))
-            except prawcore.exceptions.ServerError:
-                server_error_count = min(server_error_count + 1, 3)
-                self.inbox_stream = self.reddit.inbox.stream(
-                    pause_after=0, skip_existing=True
-                )
-                await asyncio.sleep(10 * (2 ** (server_error_count - 1)))  # Reddit server borked, try again
-                pass
-            except prawcore.exceptions.RequestException as e:
-                request_error_count = min(request_error_count + 1, 3)
-                if request_error_count >= 3:
-                    global_settings.rleb_log_error(f"[REDDIT]: process_inbox() -> {str(e)}")
-                await asyncio.sleep(60 * (2 ** (request_error_count - 1)))  # timeout error, just wait awhile and try again
             except Exception as e:
-                self.inbox_stream = self.reddit.inbox.stream(
-                    pause_after=0, skip_existing=True
-                )
-                global_settings.rleb_log_error(
-                    f"[REDDIT]: Streaming Inbox failed - {str(e)}"
-                )
-                global_settings.rleb_log_error(traceback.format_exc())
-                global_settings.thread_crashes["asyncio"] += 1
-                global_settings.last_datetime_crashed["asyncio"] = datetime.now()
+                await self._recover_stream(backoff, e, self._rebuild_inbox_stream)
             else:
-                rate_limit_errors = 0
-                server_error_count = 0
-                request_error_count = 0
-            await asyncio.sleep(10)
+                backoff.reset()
+                await asyncio.sleep(STREAM_POLL_SECONDS)
 
     async def stream_modlog(self):
         """Stream mod log entries. Async generator that yields modlog entries."""
         self.last_modlog = datetime.now()
-        rate_limit_errors = 0
-        server_error_count = 0
-        request_error_count = 0
+        backoff = StreamBackoff("stream_modlog")
         while True:
             try:
                 async for log in self.mod_log:
@@ -487,55 +489,22 @@ class RedditBridge:
                     ):
                         continue
                     self.mod_logs.append(log)
-                if self.last_modlog - datetime.now() > timedelta(hours=1):
-                    self.mod_log = self.subreddit.mod.stream.log(
-                        pause_after=0,
-                        skip_existing=True,
-                    )
+                # rebuild after a quiet hour in case the stream is stuck
+                if datetime.now() - self.last_modlog > timedelta(hours=1):
+                    self._rebuild_modlog_stream()
                     self.last_modlog = datetime.now()
 
-            except prawcore.exceptions.TooManyRequests as e:
-                rate_limit_errors = min(rate_limit_errors + 1, 3)
-                if rate_limit_errors >= 3:
-                    global_settings.rleb_log_error(f"[REDDIT]: stream_modlog() -> {str(e)}")
-                await asyncio.sleep(60 * 11 * (2 ** (rate_limit_errors - 1)))
-            except prawcore.exceptions.ServerError:
-                server_error_count = min(server_error_count + 1, 3)
-                self.mod_log = self.subreddit.mod.stream.log(
-                    pause_after=0,
-                    skip_existing=True,
-                )
-                await asyncio.sleep(10 * (2 ** (server_error_count - 1)))  # Reddit server borked, try again
-                pass
-            except prawcore.exceptions.RequestException as e:
-                request_error_count = min(request_error_count + 1, 3)
-                if request_error_count >= 3:
-                    global_settings.rleb_log_error(f"[REDDIT]: stream_modlog() -> {str(e)}")
-                await asyncio.sleep(60 * (2 ** (request_error_count - 1)))  # timeout error, just wait awhile and try again
             except Exception as e:
-                self.mod_log = self.subreddit.mod.stream.log(
-                    pause_after=0,
-                    skip_existing=True,
-                )
-                global_settings.rleb_log_error(
-                    f"[REDDIT]: Streaming Mod Log failed - {str(e)}"
-                )
-                global_settings.rleb_log_error(traceback.format_exc())
-                global_settings.thread_crashes["asyncio"] += 1
-                global_settings.last_datetime_crashed["asyncio"] = datetime.now()
+                await self._recover_stream(backoff, e, self._rebuild_modlog_stream)
             else:
-                rate_limit_errors = 0
-                server_error_count = 0
-                request_error_count = 0
-            await asyncio.sleep(10)
+                backoff.reset()
+                await asyncio.sleep(STREAM_POLL_SECONDS)
 
     # TODO refactor
     async def stream_modmail(self):
         """Stream modmail conversations. Async generator that yields modmail conversations."""
         self.last_modmail = datetime.now()
-        rate_limit_errors = 0
-        server_error_count = 0
-        request_error_count = 0
+        backoff = StreamBackoff("stream_modmail")
         while True:
             try:
                 # Within-batch deduplication (only for this single batch)
@@ -581,38 +550,11 @@ class RedditBridge:
                     self.last_flair_follow_up_check = datetime.now()
                     await self.check_flair_follow_ups()
 
-            except prawcore.exceptions.TooManyRequests as e:
-                rate_limit_errors = min(rate_limit_errors + 1, 3)
-                if rate_limit_errors >= 3:
-                    global_settings.rleb_log_error(
-                        f"[REDDIT]: stream_modmail() -> {str(e)}"
-                    )
-                await asyncio.sleep(60 * 11 * (2 ** (rate_limit_errors - 1)))
-            except prawcore.exceptions.ServerError:
-                server_error_count = min(server_error_count + 1, 3)
-                self.modmail_stream = self.subreddit.modmail.conversations(state="new")
-                await asyncio.sleep(10 * (2 ** (server_error_count - 1)))  # Reddit server borked, try again
-                pass
-            except prawcore.exceptions.RequestException as e:
-                request_error_count = min(request_error_count + 1, 3)
-                if request_error_count >= 3:
-                    global_settings.rleb_log_error(
-                        f"[REDDIT]: stream_modmail() -> {str(e)}"
-                    )
-                await asyncio.sleep(60 * (2 ** (request_error_count - 1)))  # timeout error, just wait awhile and try again
             except Exception as e:
-                self.modmail_stream = self.subreddit.modmail.conversations(state="new")
-                global_settings.rleb_log_error(
-                    f"[REDDIT]: Streaming modmail failed - {str(e)}"
-                )
-                global_settings.rleb_log_error(traceback.format_exc())
-                global_settings.thread_crashes["asyncio"] += 1
-                global_settings.last_datetime_crashed["asyncio"] = datetime.now()
+                await self._recover_stream(backoff, e, self._rebuild_modmail_stream)
             else:
-                rate_limit_errors = 0
-                server_error_count = 0
-                request_error_count = 0
-            await asyncio.sleep(10)
+                backoff.reset()
+                await asyncio.sleep(STREAM_POLL_SECONDS)
 
     async def get_meme(self, meme_subreddit: str):
         try:
