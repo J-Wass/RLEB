@@ -361,7 +361,7 @@ MONTHS = [
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
-def calculateTime(start: datetime, level=3) -> str:
+def calculateTime(start: datetime, level: int = 3) -> str:
     duration = datetime.now() - start
     seconds = duration.total_seconds()
     hours = round(seconds // 3600)
