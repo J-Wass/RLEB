@@ -115,6 +115,10 @@ class RedditBridge:
         # left for the mods isn't reloaded every loop.
         self.seen_flair_follow_ups: set[tuple[str, str]] = set()
 
+    # An error raised inside an asyncpraw stream closes it for good: iterating over it
+    # again yields nothing and raises nothing. So every except branch in the loops below
+    # must rebuild its stream.
+
     # When called, it will create all async streaming tasks and add them to the event loop.
     async def start(self):
         # We are required to await the subreddit before using it in future calls.
@@ -273,6 +277,9 @@ class RedditBridge:
 
             except prawcore.exceptions.TooManyRequests as e:
                 rate_limit_errors = min(rate_limit_errors + 1, 3)
+                self.submission_stream = self.subreddit.stream.submissions(
+                    pause_after=0, skip_existing=True
+                )
                 if rate_limit_errors >= 3:
                     global_settings.rleb_log_error(
                         f"[REDDIT]: stream_new_submissions() -> {str(e)}"
@@ -287,6 +294,9 @@ class RedditBridge:
                 pass
             except prawcore.exceptions.RequestException as e:
                 request_error_count = min(request_error_count + 1, 3)
+                self.submission_stream = self.subreddit.stream.submissions(
+                    pause_after=0, skip_existing=True
+                )
                 if request_error_count >= 3:
                     global_settings.rleb_log_error(
                         f"[REDDIT]: stream_new_submissions() -> {str(e)}"
@@ -326,6 +336,8 @@ class RedditBridge:
                         > 60 * 5
                     ):
                         continue
+                    # Updated for every recent comment, not just verified ones, to show
+                    # that the stream is alive.
                     self.last_comment = datetime.now()
 
                     async for flair in self.subreddit.flair(comment.author):
@@ -341,7 +353,7 @@ class RedditBridge:
                         ):
                             self.comments.append(comment)
                             break
-                if self.last_comment - datetime.now() > timedelta(hours=1):
+                if datetime.now() - self.last_comment > timedelta(hours=1):
                     self.comment_stream = self.subreddit.stream.comments(
                         pause_after=0, skip_existing=True
                     )
@@ -349,6 +361,9 @@ class RedditBridge:
 
             except prawcore.exceptions.TooManyRequests as e:
                 rate_limit_errors = min(rate_limit_errors + 1, 3)
+                self.comment_stream = self.subreddit.stream.comments(
+                    pause_after=0, skip_existing=True
+                )
                 if rate_limit_errors >= 3:
                     global_settings.rleb_log_error(
                         f"[REDDIT]: stream_verified_comments() -> {str(e)}"
@@ -363,6 +378,9 @@ class RedditBridge:
                 pass
             except prawcore.exceptions.RequestException as e:
                 request_error_count = min(request_error_count + 1, 3)
+                self.comment_stream = self.subreddit.stream.comments(
+                    pause_after=0, skip_existing=True
+                )
                 if request_error_count >= 3:
                     global_settings.rleb_log_error(
                         f"[REDDIT]: stream_verified_comments() -> {str(e)}"
@@ -434,6 +452,9 @@ class RedditBridge:
                     await self.reddit.inbox.mark_read([unread_message])
             except prawcore.exceptions.TooManyRequests as e:
                 rate_limit_errors = min(rate_limit_errors + 1, 3)
+                self.inbox_stream = self.reddit.inbox.stream(
+                    pause_after=0, skip_existing=True
+                )
                 if rate_limit_errors >= 3:
                     global_settings.rleb_log_error(f"[REDDIT]: process_inbox() -> {str(e)}")
                 await asyncio.sleep(60 * 11 * (2 ** (rate_limit_errors - 1)))
@@ -446,6 +467,9 @@ class RedditBridge:
                 pass
             except prawcore.exceptions.RequestException as e:
                 request_error_count = min(request_error_count + 1, 3)
+                self.inbox_stream = self.reddit.inbox.stream(
+                    pause_after=0, skip_existing=True
+                )
                 if request_error_count >= 3:
                     global_settings.rleb_log_error(f"[REDDIT]: process_inbox() -> {str(e)}")
                 await asyncio.sleep(60 * (2 ** (request_error_count - 1)))  # timeout error, just wait awhile and try again
@@ -487,7 +511,7 @@ class RedditBridge:
                     ):
                         continue
                     self.mod_logs.append(log)
-                if self.last_modlog - datetime.now() > timedelta(hours=1):
+                if datetime.now() - self.last_modlog > timedelta(hours=1):
                     self.mod_log = self.subreddit.mod.stream.log(
                         pause_after=0,
                         skip_existing=True,
@@ -496,6 +520,10 @@ class RedditBridge:
 
             except prawcore.exceptions.TooManyRequests as e:
                 rate_limit_errors = min(rate_limit_errors + 1, 3)
+                self.mod_log = self.subreddit.mod.stream.log(
+                    pause_after=0,
+                    skip_existing=True,
+                )
                 if rate_limit_errors >= 3:
                     global_settings.rleb_log_error(f"[REDDIT]: stream_modlog() -> {str(e)}")
                 await asyncio.sleep(60 * 11 * (2 ** (rate_limit_errors - 1)))
@@ -509,6 +537,10 @@ class RedditBridge:
                 pass
             except prawcore.exceptions.RequestException as e:
                 request_error_count = min(request_error_count + 1, 3)
+                self.mod_log = self.subreddit.mod.stream.log(
+                    pause_after=0,
+                    skip_existing=True,
+                )
                 if request_error_count >= 3:
                     global_settings.rleb_log_error(f"[REDDIT]: stream_modlog() -> {str(e)}")
                 await asyncio.sleep(60 * (2 ** (request_error_count - 1)))  # timeout error, just wait awhile and try again

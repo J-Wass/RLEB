@@ -8,6 +8,8 @@ import asyncio
 # Add parent directory to path so we can import modules
 sys.path.append(os.path.dirname(os.path.realpath(__file__)) + "/../..")
 
+import asyncprawcore as prawcore
+
 from reddit_bridge import RedditBridge, multiflair_request_keys
 import global_settings
 
@@ -824,3 +826,100 @@ class TestRedditBridge(unittest.IsolatedAsyncioTestCase):
         count = await self.bridge.get_modqueue_count()
         self.assertEqual(count, 2)
 
+    # loop method, bridge attribute holding the stream, path of the mocked factory
+    STREAMS = [
+        ("stream_new_submissions", "submission_stream", "subreddit.stream.submissions"),
+        ("stream_verified_comments", "comment_stream", "subreddit.stream.comments"),
+        ("process_inbox", "inbox_stream", "reddit.inbox.stream"),
+        ("stream_modlog", "mod_log", "subreddit.mod.stream.log"),
+    ]
+
+    @staticmethod
+    def _stream(*items):
+        """A real async generator, so raising an item closes it like asyncpraw's."""
+
+        async def gen():
+            for item in items:
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+            while True:
+                yield None
+
+        return gen()
+
+    def _set_factory(self, path, **kwargs):
+        *parents, name = path.split(".")
+        target = self.bridge
+        for parent in parents:
+            target = getattr(target, parent)
+        factory = MagicMock(**kwargs)
+        setattr(target, name, factory)
+        return factory
+
+    async def _run_loop(self, method, sleeps):
+        """Run a stream loop until it has slept this many times. Returns the delays."""
+        delays = []
+
+        async def fake_sleep(delay):
+            delays.append(delay)
+            if len(delays) >= sleeps:
+                raise asyncio.CancelledError
+
+        with patch("reddit_bridge.asyncio.sleep", fake_sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                await getattr(self.bridge, method)()
+        return delays
+
+    async def test_streams_are_replaced_after_errors(self):
+        errors = [
+            prawcore.exceptions.RequestException(OSError("no network"), (), {}),
+            prawcore.exceptions.TooManyRequests(MagicMock(status=429, headers={})),
+            prawcore.exceptions.ServerError(MagicMock(status=503)),
+            ValueError("unexpected"),
+        ]
+        for method, attribute, path in self.STREAMS:
+            for error in errors:
+                with self.subTest(method=method, error=type(error).__name__):
+                    setattr(self.bridge, attribute, self._stream(error))
+                    fresh = self._stream()
+                    self._set_factory(path, return_value=fresh)
+                    with patch.dict(global_settings.thread_crashes):
+                        await self._run_loop(method, sleeps=2)
+                    self.assertIs(getattr(self.bridge, attribute), fresh)
+
+    async def test_comments_keep_flowing_after_network_errors(self):
+        async def flair(author):
+            yield {"flair_text": "verified pro"}
+
+        self.bridge.subreddit.flair = flair
+        before, after = (
+            MagicMock(created_utc=datetime.now().timestamp()) for _ in range(2)
+        )
+        error = prawcore.exceptions.RequestException(OSError("no network"), (), {})
+        self.bridge.comment_stream = self._stream(before, error)
+        self._set_factory(
+            "subreddit.stream.comments",
+            side_effect=[self._stream(error) for _ in range(3)] + [self._stream(after)],
+        )
+
+        delays = await self._run_loop("stream_verified_comments", sleeps=9)
+
+        self.assertEqual(self.bridge.comments, [before, after])
+        # The wait grows up to a cap. Each one is followed by the usual 10s.
+        self.assertEqual(delays, [60, 10, 120, 10, 240, 10, 240, 10, 10])
+
+    async def test_quiet_streams_are_rebuilt_after_an_hour(self):
+        start = datetime.now()
+        for method, attribute, path in self.STREAMS:
+            if method == "process_inbox":
+                continue  # Has no hourly rebuild.
+            for minutes, rebuilds in [(59, 0), (61, 1)]:
+                with self.subTest(method=method, minutes=minutes):
+                    setattr(self.bridge, attribute, self._stream())
+                    factory = self._set_factory(path, return_value=self._stream())
+                    with patch("reddit_bridge.datetime", wraps=datetime) as clock:
+                        later = start + timedelta(minutes=minutes)
+                        clock.now.side_effect = [start] + [later] * 5
+                        await self._run_loop(method, sleeps=1)
+                    self.assertEqual(factory.call_count, rebuilds)
